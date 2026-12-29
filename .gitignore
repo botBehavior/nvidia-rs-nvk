@@ -1,0 +1,24 @@
+# Kernel build outputs
+*.ko
+*.o
+*.mod
+*.mod.c
+*.mod.o
+*.cmd
+*.order
+*.symvers
+*.dwo
+.tmp_versions/
+.cache.mk
+.*.cmd
+.*.d
+
+# Test binaries & compiled SPIR-V
+tests/nvk_vulkan_smoke
+tests/nvk_async_sched_test
+tests/nvk_sparse_vmbind_test
+tests/nvk_irq_lat_bench
+tests/nvk_prime_probe
+tests/nvk_p2p_shader_test
+tests/nvk_p2p_bw_bench
+tests/shaders/*.spv

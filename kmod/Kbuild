@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: MIT OR GPL-2.0-only
+# Out-of-tree companion DRM module implementing a Nouveau 1.4.3 / NVK
+# (VM_BIND + EXEC + drm_sched + hardirq fences + PRIME) UAPI bridge on top of
+# nvidia_rs.ko's exported kernel symbols.
+obj-m += nvidia_rs_nvk.o
+
+ifdef NV_RS_SRC
+ccflags-y += -I$(NV_RS_SRC)/kernel-open/nvidia-modeset -I$(NV_RS_SRC)/kernel-open/common
+endif

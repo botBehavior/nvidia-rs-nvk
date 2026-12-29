@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: MIT
+CC ?= gcc
+CFLAGS ?= -O2 -Wall -Wextra
+VK_CFLAGS ?=
+VK_LDFLAGS ?= -lvulkan
+GLSLANG ?= glslangValidator
+
+DRM_BINS := nvk_async_sched_test nvk_sparse_vmbind_test nvk_prime_probe
+VK_BINS  := nvk_vulkan_smoke nvk_irq_lat_bench nvk_p2p_shader_test nvk_p2p_bw_bench
+SPVS     := shaders/p2p_write.spv shaders/p2p_read.spv shaders/p2p_bw.spv
+
+.PHONY: all drm vulkan shaders clean
+
+all: drm vulkan shaders
+
+drm: $(DRM_BINS)
+
+vulkan: $(VK_BINS)
+
+shaders: $(SPVS)
+
+nvk_async_sched_test: nvk_async_sched_test.c
+	$(CC) $(CFLAGS) $< -o $@
+
+nvk_sparse_vmbind_test: nvk_sparse_vmbind_test.c
+	$(CC) $(CFLAGS) $< -o $@
+
+nvk_prime_probe: nvk_prime_probe.c
+	$(CC) $(CFLAGS) $< -o $@
+
+nvk_vulkan_smoke: nvk_vulkan_smoke.c
+	$(CC) $(CFLAGS) $(VK_CFLAGS) $< -ldl -lm -o $@
+
+nvk_irq_lat_bench: nvk_irq_lat_bench.c
+	$(CC) $(CFLAGS) $(VK_CFLAGS) $< $(VK_LDFLAGS) -o $@
+
+nvk_p2p_shader_test: nvk_p2p_shader_test.c
+	$(CC) $(CFLAGS) $(VK_CFLAGS) $< $(VK_LDFLAGS) -o $@
+
+nvk_p2p_bw_bench: nvk_p2p_bw_bench.c
+	$(CC) $(CFLAGS) $(VK_CFLAGS) $< $(VK_LDFLAGS) -o $@
+
+shaders/%.spv: shaders/%.comp
+	$(GLSLANG) -V $< -o $@
+
+clean:
+	rm -f $(DRM_BINS) $(VK_BINS) $(SPVS)

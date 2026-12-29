@@ -1,0 +1,17 @@
+#version 450
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Src { uvec4 data[]; } src_buf;
+layout(set = 0, binding = 1) writeonly buffer Dst { uvec4 data[]; } dst_buf;
+layout(push_constant) uniform PC {
+    uint count;
+    uint xor_key;
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    uvec4 key = uvec4(pc.xor_key, pc.xor_key ^ 0x55555555u, pc.xor_key ^ 0xaaaaaaaau, pc.xor_key + 1u);
+    for (uint i = idx; i < pc.count; i += stride) {
+        dst_buf.data[i] = src_buf.data[i] ^ key;
+    }
+}
