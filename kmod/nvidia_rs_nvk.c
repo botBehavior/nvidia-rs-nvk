@@ -24,11 +24,13 @@
  */
 
 #include <linux/atomic.h>
+#include <linux/bitmap.h>
 #include <linux/delay.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-fence.h>
 #include <linux/dma-fence-chain.h>
 #include <linux/dma-mapping.h>
+#include <linux/dma-resv.h>
 #include <linux/io.h>
 #include <linux/iosys-map.h>
 #include <linux/idr.h>
@@ -39,6 +41,7 @@
 #include <linux/mutex.h>
 #include <linux/pci.h>
 #include <linux/scatterlist.h>
+#include <linux/sched/signal.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <linux/version.h>
@@ -83,6 +86,27 @@ struct nv_rs_nvk_push {
 	u32 flags;
 };
 
+struct nv_rs_nvk_gpu_info {
+	u64 vram_total;
+	u64 vram_usable;
+	u32 graph_units;
+	u32 class_gpfifo;
+	u32 class_3d;
+	u32 class_compute;
+	u32 class_copy;
+	u32 class_i2m;
+	u32 class_2d;
+	u8  generic_page_kind;
+	u8  mmu_v3;
+	u8  is_gsp_rm;
+	u8  reserved;
+};
+
+#define NVK_MAX_HW_CHANS     256
+#define NVK_MAX_VM_BIND_OPS  65536
+#define NVK_MAX_SYNCOBJS     1024
+#define NVK_EXEC_CREDIT_LIMIT 2048
+
 extern int nv_rs_nvk_vas_create(u32 gpu_id, u32 *out_vas_id);
 extern int nv_rs_nvk_vas_destroy(u32 gpu_id, u32 vas_id);
 extern int nv_rs_nvk_vas_map_vram(u32 gpu_id, u32 vas_id, u64 va,
@@ -104,10 +128,14 @@ extern int nv_rs_nvk_chan_wait(u32 gpu_id, u32 chan_id, u32 seq,
 			       u32 timeout_ms);
 extern int nv_rs_nvk_chan_poll(u32 gpu_id, u32 chan_id, u32 seq);
 extern u32 nv_rs_nvk_chan_seq_read(u32 gpu_id, u32 chan_id);
+extern u32 nv_rs_nvk_chan_gp_get(u32 gpu_id, u32 chan_id);
+extern int nv_rs_nvk_chan_recover(u32 gpu_id, u32 chan_id);
 extern int nv_rs_nvk_irq_register(u32 gpu_id,
 				  void (*cb)(void *ctx, u32 engine_slots),
 				  void *ctx);
 extern int nv_rs_nvk_get_zcull_info(u32 gpu_id, u32 *out_u32x12);
+extern int nv_rs_nvk_get_gpu_info(u32 gpu_id, struct nv_rs_nvk_gpu_info *out);
+extern u64 nv_rs_nvk_read_ptimer(u32 gpu_id);
 
 static bool compat_nouveau_name = true;
 module_param(compat_nouveau_name, bool, 0444);
@@ -118,6 +146,11 @@ static bool irq_driven_fences = true;
 module_param(irq_driven_fences, bool, 0644);
 MODULE_PARM_DESC(irq_driven_fences,
 		 "Signal async drm_sched fences from GPU non-stall IRQs (default 1; 0 forces poll_wq A/B)");
+
+static unsigned int job_timeout_ms = 5000;
+module_param(job_timeout_ms, uint, 0644);
+MODULE_PARM_DESC(job_timeout_ms,
+		 "GPU job hang-recovery timeout in milliseconds (default 5000)");
 
 static bool trace_ioctls;
 module_param(trace_ioctls, bool, 0644);
@@ -193,6 +226,8 @@ struct nv_rs_nvk_dev {
 	struct pci_dev *pdev;
 	u32 gpu_id;
 	struct nv_rs_kms_gpu_caps caps;
+	struct nv_rs_nvk_gpu_info info;
+	bool info_live;
 	u16 chipset;
 	u8  revision;
 	u8  nvif_family;
@@ -208,12 +243,14 @@ struct nv_rs_nvk_dev {
 	spinlock_t fence_lock;
 	struct list_head pending_fences;
 	struct delayed_work watchdog_work;
+	DECLARE_BITMAP(poisoned_chans, NVK_MAX_HW_CHANS);
 	bool irq_registered;
 	atomic64_t irq_events;
 	atomic64_t irq_signals;
 	atomic64_t fast_signals;
 	atomic64_t watchdog_signals;
 	atomic64_t poll_signals;
+	atomic64_t hang_recoveries;
 	struct drm_nouveau_get_zcull_info zcull;
 	bool zcull_live;
 	u64 fence_ctx;
@@ -254,6 +291,7 @@ struct nv_rs_nvk_gem {
 	u32 tile_flags;
 	bool is_vram;
 	bool imported;
+	bool shared;
 	struct nv_rs_modeset_vram_alloc vram;
 	u64 bar1_phys;
 	u64 bar1_cookie;
@@ -494,6 +532,7 @@ static struct dma_buf *nvk_gem_prime_export(struct drm_gem_object *obj,
 {
 	struct nv_rs_nvk_gem *bo = to_nvk_gem(obj);
 
+	bo->shared = true;
 	if (bo->is_vram) {
 		DEFINE_DMA_BUF_EXPORT_INFO(exp_info);
 
@@ -595,6 +634,7 @@ nvk_gem_prime_import_sg_table(struct drm_device *dev,
 	bo->ndev = ndev;
 	bo->domain = NOUVEAU_GEM_DOMAIN_GART;
 	bo->imported = true;
+	bo->shared = true;
 	bo->import_sgt = sgt;
 	bo->page_count = total_pages;
 	bo->base.funcs = &nvk_gem_funcs;
@@ -669,6 +709,65 @@ static int nvk_drm_open(struct drm_device *dev, struct drm_file *file)
 	return 0;
 }
 
+static void nvk_cancel_chan_fences(struct nv_rs_nvk_dev *ndev, u32 hw_chan_id,
+				   int err);
+
+static inline bool nvk_chan_is_poisoned(struct nv_rs_nvk_dev *ndev,
+					u32 hw_chan_id)
+{
+	return hw_chan_id > 0 && hw_chan_id <= NVK_MAX_HW_CHANS &&
+	       test_bit(hw_chan_id - 1, ndev->poisoned_chans);
+}
+
+static inline void nvk_chan_mark_poisoned(struct nv_rs_nvk_dev *ndev,
+					  u32 hw_chan_id)
+{
+	if (hw_chan_id > 0 && hw_chan_id <= NVK_MAX_HW_CHANS)
+		set_bit(hw_chan_id - 1, ndev->poisoned_chans);
+}
+
+static inline void nvk_chan_clear_poisoned(struct nv_rs_nvk_dev *ndev,
+					   u32 hw_chan_id)
+{
+	if (hw_chan_id > 0 && hw_chan_id <= NVK_MAX_HW_CHANS)
+		clear_bit(hw_chan_id - 1, ndev->poisoned_chans);
+}
+
+static void nvk_drain_and_destroy_chan(struct nv_rs_nvk_dev *ndev,
+				       struct nv_rs_nvk_chan *ch,
+				       struct dma_fence *fence)
+{
+	unsigned long wait_jiffies = msecs_to_jiffies(min_t(u32, job_timeout_ms, 2000U));
+
+	if (ch->exec_entity_ready) {
+		drm_sched_entity_destroy(&ch->exec_entity);
+		ch->exec_entity_ready = false;
+	}
+	if (fence) {
+		if (fatal_signal_pending(current) ||
+		    (ch->hw_chan_id && nvk_chan_is_poisoned(ndev, ch->hw_chan_id))) {
+			if (ch->hw_chan_id) {
+				nvk_chan_mark_poisoned(ndev, ch->hw_chan_id);
+				nv_rs_nvk_chan_recover(ndev->gpu_id, ch->hw_chan_id);
+				nvk_cancel_chan_fences(ndev, ch->hw_chan_id, -ECANCELED);
+			}
+		} else if (dma_fence_wait_timeout(fence, false, wait_jiffies) == 0) {
+			pr_warn("nvidia_rs_nvk: teardown drain timeout hw_chan=%u; preempting\n",
+				ch->hw_chan_id);
+			if (ch->hw_chan_id) {
+				nvk_chan_mark_poisoned(ndev, ch->hw_chan_id);
+				nv_rs_nvk_chan_recover(ndev->gpu_id, ch->hw_chan_id);
+				nvk_cancel_chan_fences(ndev, ch->hw_chan_id, -ECANCELED);
+			}
+		}
+		dma_fence_put(fence);
+	}
+	if (ch->hw_chan_id) {
+		nv_rs_nvk_chan_destroy(ndev->gpu_id, ch->hw_chan_id);
+		nvk_chan_clear_poisoned(ndev, ch->hw_chan_id);
+	}
+}
+
 static void nvk_drm_postclose(struct drm_device *dev, struct drm_file *file)
 {
 	struct nv_rs_nvk_file *fpriv = file->driver_priv;
@@ -683,29 +782,22 @@ static void nvk_drm_postclose(struct drm_device *dev, struct drm_file *file)
 
 	ndev = fpriv->ndev;
 
-	/* Drain all queued/in-flight channel jobs before tearing down HW channels. */
+	/* Drain or preempt all queued/in-flight channel jobs before tearing down HW channels. */
 	for (;;) {
 		mutex_lock(&fpriv->lock);
 		ch = NULL;
+		fence = NULL;
 		idr_for_each_entry(&fpriv->chans, ch, id) {
 			idr_remove(&fpriv->chans, id);
+			fence = ch->last_fence;
+			ch->last_fence = NULL;
 			break;
 		}
 		mutex_unlock(&fpriv->lock);
 		if (!ch)
 			break;
 
-		if (ch->exec_entity_ready) {
-			drm_sched_entity_destroy(&ch->exec_entity);
-			ch->exec_entity_ready = false;
-		}
-		if (ch->last_fence) {
-			dma_fence_wait(ch->last_fence, false);
-			dma_fence_put(ch->last_fence);
-			ch->last_fence = NULL;
-		}
-		if (ch->hw_chan_id)
-			nv_rs_nvk_chan_destroy(ndev->gpu_id, ch->hw_chan_id);
+		nvk_drain_and_destroy_chan(ndev, ch, fence);
 		kfree(ch);
 	}
 	idr_destroy(&fpriv->chans);
@@ -776,11 +868,16 @@ static int nvk_ioctl_getparam(struct drm_device *dev, void *data,
 		gp->value = 0;
 		break;
 	case NOUVEAU_GETPARAM_GRAPH_UNITS:
-		gp->value = 0x2306;
+		gp->value = (ndev->info_live && ndev->info.graph_units) ?
+			    ndev->info.graph_units : 0x2306;
 		break;
-	case NOUVEAU_GETPARAM_PTIMER_TIME:
-		gp->value = ktime_get_ns();
+	case NOUVEAU_GETPARAM_PTIMER_TIME: {
+		u64 hw_t = nv_rs_nvk_read_ptimer(ndev->gpu_id);
+
+		gp->value = (hw_t != 0 && hw_t != U64_MAX) ?
+			    hw_t : ktime_get_ns();
 		break;
+	}
 	case NOUVEAU_GETPARAM_HAS_BO_USAGE:
 		gp->value = 1;
 		break;
@@ -871,9 +968,17 @@ static int nvk_ioctl_gem_new(struct drm_device *dev, void *data,
 	}
 
 	/* Place VRAM-requested allocations in physical VRAM (with BAR1 ReBAR map);
+	 * promote large BO alignment to 2 MiB / 64 KiB so Ga10xMem uses huge/big PTEs;
 	 * fall back to DMA-mapped GART only if VRAM allocation fails and GART is allowed. */
 	if (bo->domain & NOUVEAU_GEM_DOMAIN_VRAM) {
-		ret = nv_rs_modeset_vram_alloc(ndev->gpu_id, size, align, 0,
+		u64 vram_align = align;
+
+		if (size >= (2ULL << 20) && vram_align < (2ULL << 20))
+			vram_align = 2ULL << 20;
+		else if (size >= (64ULL << 10) && vram_align < (64ULL << 10))
+			vram_align = 64ULL << 10;
+
+		ret = nv_rs_modeset_vram_alloc(ndev->gpu_id, size, vram_align, 0,
 					       &bo->vram);
 		if (ret == 0) {
 			bo->is_vram = true;
@@ -975,6 +1080,26 @@ static int nvk_ioctl_gem_info(struct drm_device *dev, void *data,
 static int nvk_ioctl_gem_cpu_prep(struct drm_device *dev, void *data,
 				  struct drm_file *file)
 {
+	struct drm_nouveau_gem_cpu_prep *req = data;
+	struct drm_gem_object *obj;
+	bool write = !!(req->flags & NOUVEAU_GEM_CPU_PREP_WRITE);
+	bool nowait = !!(req->flags & NOUVEAU_GEM_CPU_PREP_NOWAIT);
+	unsigned long timeout = nowait ? 0 : msecs_to_jiffies(max_t(u32, job_timeout_ms, 100U));
+	long lret;
+
+	obj = drm_gem_object_lookup(file, req->handle);
+	if (!obj)
+		return -ENOENT;
+
+	lret = dma_resv_wait_timeout(obj->resv,
+				     dma_resv_usage_rw(write),
+				     true, timeout);
+	drm_gem_object_put(obj);
+
+	if (lret == 0)
+		return nowait ? -EBUSY : -ETIMEDOUT;
+	if (lret < 0)
+		return (int)lret;
 	return 0;
 }
 
@@ -1009,13 +1134,11 @@ static inline bool nvk_seq_reached(u32 done, u32 target)
 }
 
 static void nvk_drain_signaled_fences(struct nv_rs_nvk_dev *ndev,
-				      atomic64_t *counter, bool check_timeout)
+				      atomic64_t *counter, bool rearm_watchdog)
 {
 	LIST_HEAD(signaled);
-	LIST_HEAD(timed_out);
 	struct nvk_hw_fence *hf, *tmp;
 	unsigned long flags;
-	u64 now = check_timeout ? ktime_get_ns() : 0;
 	bool still_pending;
 
 	spin_lock_irqsave(&ndev->fence_lock, flags);
@@ -1026,8 +1149,6 @@ static void nvk_drain_signaled_fences(struct nv_rs_nvk_dev *ndev,
 			list_move_tail(&hf->pending_link, &signaled);
 		} else if (done != 0 && nvk_seq_reached(done, hf->hw_seq)) {
 			list_move_tail(&hf->pending_link, &signaled);
-		} else if (check_timeout && now >= hf->deadline_ns) {
-			list_move_tail(&hf->pending_link, &timed_out);
 		}
 	}
 	still_pending = !list_empty(&ndev->pending_fences);
@@ -1044,17 +1165,7 @@ static void nvk_drain_signaled_fences(struct nv_rs_nvk_dev *ndev,
 		dma_fence_put(&hf->base);
 	}
 
-	list_for_each_entry_safe(hf, tmp, &timed_out, pending_link) {
-		list_del_init(&hf->pending_link);
-		pr_err("nvidia_rs_nvk: IRQ fence timeout hw_chan=%u seq=%u done=%u\n",
-		       hf->hw_chan_id, hf->hw_seq,
-		       nv_rs_nvk_chan_seq_read(ndev->gpu_id, hf->hw_chan_id));
-		dma_fence_set_error(&hf->base, -ETIMEDOUT);
-		dma_fence_signal(&hf->base);
-		dma_fence_put(&hf->base);
-	}
-
-	if (still_pending && check_timeout && ndev->poll_wq)
+	if (still_pending && rearm_watchdog && ndev->poll_wq)
 		mod_delayed_work(ndev->poll_wq, &ndev->watchdog_work,
 				 msecs_to_jiffies(20));
 }
@@ -1082,7 +1193,6 @@ static void nvk_hw_fence_wait_work(struct work_struct *work)
 {
 	struct nvk_hw_fence *hf = container_of(work, struct nvk_hw_fence,
 					       wait_work);
-	u64 deadline = ktime_get_ns() + 10000000000ULL; /* 10s */
 	u32 spins = 0;
 	int rc = 0;
 
@@ -1101,13 +1211,6 @@ static void nvk_hw_fence_wait_work(struct work_struct *work)
 		}
 		if (rc < 0) {
 			dma_fence_set_error(&hf->base, rc);
-			dma_fence_signal(&hf->base);
-			break;
-		}
-		if (ktime_get_ns() >= deadline) {
-			pr_err("nvidia_rs_nvk: async fence timeout hw_chan=%u seq=%u\n",
-			       hf->hw_chan_id, hf->hw_seq);
-			dma_fence_set_error(&hf->base, -ETIMEDOUT);
 			dma_fence_signal(&hf->base);
 			break;
 		}
@@ -1293,6 +1396,9 @@ static struct dma_fence *nvk_sched_run_job(struct drm_sched_job *sjob)
 		return dma_fence_get_stub();
 	}
 
+	if (nvk_chan_is_poisoned(ndev, job->hw_chan_id))
+		return ERR_PTR(-ECANCELED);
+
 	hf = kzalloc(sizeof(*hf), GFP_KERNEL);
 	if (!hf)
 		return ERR_PTR(-ENOMEM);
@@ -1300,8 +1406,9 @@ static struct dma_fence *nvk_sched_run_job(struct drm_sched_job *sjob)
 	ret = nv_rs_nvk_chan_exec(ndev->gpu_id, job->hw_chan_id, job->pushes,
 				  job->push_count, &seq);
 	if (ret) {
-		pr_err("nvidia_rs_nvk: async EXEC hw_chan=%u pushes=%u failed: %d\n",
-		       job->hw_chan_id, job->push_count, ret);
+		if (ret != -ECANCELED)
+			pr_err("nvidia_rs_nvk: async EXEC hw_chan=%u pushes=%u failed: %d\n",
+			       job->hw_chan_id, job->push_count, ret);
 		kfree(hf);
 		return ERR_PTR(ret);
 	}
@@ -1314,7 +1421,8 @@ static struct dma_fence *nvk_sched_run_job(struct drm_sched_job *sjob)
 	hf->ndev = ndev;
 	hf->hw_chan_id = job->hw_chan_id;
 	hf->hw_seq = seq;
-	hf->deadline_ns = ktime_get_ns() + 10000000000ULL;
+	hf->deadline_ns = ktime_get_ns() +
+			  (u64)max_t(u32, job_timeout_ms, 100U) * 1000000ULL;
 	atomic_set(&hf->cancelled, 0);
 
 	/* 1 ref returned to drm_sched, 1 ref owned by job. */
@@ -1374,16 +1482,59 @@ static void nvk_detach_and_signal_fence(struct nvk_hw_fence *hf, int err)
 		dma_fence_put(&hf->base);
 }
 
+static void nvk_cancel_chan_fences(struct nv_rs_nvk_dev *ndev, u32 hw_chan_id,
+				   int err)
+{
+	LIST_HEAD(killed);
+	struct nvk_hw_fence *hf, *tmp;
+	unsigned long flags;
+
+	spin_lock_irqsave(&ndev->fence_lock, flags);
+	list_for_each_entry_safe(hf, tmp, &ndev->pending_fences, pending_link) {
+		if (hf->hw_chan_id == hw_chan_id) {
+			atomic_set(&hf->cancelled, 1);
+			list_move_tail(&hf->pending_link, &killed);
+		}
+	}
+	spin_unlock_irqrestore(&ndev->fence_lock, flags);
+
+	list_for_each_entry_safe(hf, tmp, &killed, pending_link) {
+		list_del_init(&hf->pending_link);
+		dma_fence_set_error(&hf->base, err);
+		dma_fence_signal(&hf->base);
+		dma_fence_put(&hf->base);
+	}
+}
+
 static enum drm_gpu_sched_stat nvk_sched_timedout_job(struct drm_sched_job *sjob)
 {
 	struct nvk_sched_job *job = container_of(sjob, struct nvk_sched_job,
 						 base);
+	struct nv_rs_nvk_dev *ndev = job->ndev;
 
-	pr_err("nvidia_rs_nvk: drm_sched job timeout (is_bind=%u hw_chan=%u)\n",
-	       job->is_bind, job->hw_chan_id);
+	if (job->is_bind) {
+		pr_err("nvidia_rs_nvk: drm_sched VM_BIND timeout\n");
+		return DRM_GPU_SCHED_STAT_NO_HANG;
+	}
+
+	pr_err("nvidia_rs_nvk: GPU hang detected hw_chan=%u seq=%u done=%u gp_get=%u — preempting & banning channel\n",
+	       job->hw_chan_id,
+	       job->hw_fence ? job->hw_fence->hw_seq : 0,
+	       nv_rs_nvk_chan_seq_read(ndev->gpu_id, job->hw_chan_id),
+	       nv_rs_nvk_chan_gp_get(ndev->gpu_id, job->hw_chan_id));
+
+	drm_sched_stop(&ndev->exec_sched, NULL);
+
+	nvk_chan_mark_poisoned(ndev, job->hw_chan_id);
+	nv_rs_nvk_chan_recover(ndev->gpu_id, job->hw_chan_id);
+	atomic64_inc(&ndev->hang_recoveries);
+
 	if (job->hw_fence)
 		nvk_detach_and_signal_fence(job->hw_fence, -ETIMEDOUT);
-	return DRM_GPU_SCHED_STAT_NO_HANG;
+	nvk_cancel_chan_fences(ndev, job->hw_chan_id, -ECANCELED);
+
+	drm_sched_start(&ndev->exec_sched, 0);
+	return DRM_GPU_SCHED_STAT_RESET;
 }
 
 static void nvk_sched_cancel_job(struct drm_sched_job *sjob)
@@ -1439,16 +1590,16 @@ static void nvk_sig_prep_fini(struct nvk_sig_prep *sp)
 			if (sp->syncobjs[i])
 				drm_syncobj_put(sp->syncobjs[i]);
 		}
-		kfree(sp->syncobjs);
+		kvfree(sp->syncobjs);
 	}
 	if (sp->chains) {
 		for (i = 0; i < sp->count; i++) {
 			if (sp->chains[i])
 				dma_fence_chain_free(sp->chains[i]);
 		}
-		kfree(sp->chains);
+		kvfree(sp->chains);
 	}
-	kfree(sp->raw);
+	kvfree(sp->raw);
 	memset(sp, 0, sizeof(*sp));
 }
 
@@ -1460,13 +1611,13 @@ static int nvk_sig_prep_init(struct nvk_sig_prep *sp, struct drm_file *file,
 	memset(sp, 0, sizeof(*sp));
 	if (sig_count == 0)
 		return 0;
-	if (sig_count > 64)
+	if (sig_count > NVK_MAX_SYNCOBJS)
 		return -EINVAL;
 
 	sp->count = sig_count;
-	sp->raw = kcalloc(sig_count, sizeof(*sp->raw), GFP_KERNEL);
-	sp->syncobjs = kcalloc(sig_count, sizeof(*sp->syncobjs), GFP_KERNEL);
-	sp->chains = kcalloc(sig_count, sizeof(*sp->chains), GFP_KERNEL);
+	sp->raw = kvcalloc(sig_count, sizeof(*sp->raw), GFP_KERNEL);
+	sp->syncobjs = kvcalloc(sig_count, sizeof(*sp->syncobjs), GFP_KERNEL);
+	sp->chains = kvcalloc(sig_count, sizeof(*sp->chains), GFP_KERNEL);
 	if (!sp->raw || !sp->syncobjs || !sp->chains) {
 		nvk_sig_prep_fini(sp);
 		return -ENOMEM;
@@ -1523,16 +1674,16 @@ static int nvk_job_add_waits(struct drm_sched_job *sjob, struct drm_file *file,
 
 	if (wait_count == 0)
 		return 0;
-	if (wait_count > 64)
+	if (wait_count > NVK_MAX_SYNCOBJS)
 		return -EINVAL;
 
-	waits = kcalloc(wait_count, sizeof(*waits), GFP_KERNEL);
+	waits = kvcalloc(wait_count, sizeof(*waits), GFP_KERNEL);
 	if (!waits)
 		return -ENOMEM;
 
 	if (copy_from_user(waits, u64_to_user_ptr(wait_ptr),
 			   wait_count * sizeof(*waits))) {
-		kfree(waits);
+		kvfree(waits);
 		return -EFAULT;
 	}
 
@@ -1559,7 +1710,7 @@ static int nvk_job_add_waits(struct drm_sched_job *sjob, struct drm_file *file,
 		}
 	}
 
-	kfree(waits);
+	kvfree(waits);
 	return ret;
 }
 
@@ -1571,16 +1722,16 @@ static int nvk_wait_syncobjs(struct drm_file *file, u64 wait_ptr, u32 wait_count
 
 	if (wait_count == 0)
 		return 0;
-	if (wait_count > 64)
+	if (wait_count > NVK_MAX_SYNCOBJS)
 		return -EINVAL;
 
-	waits = kcalloc(wait_count, sizeof(*waits), GFP_KERNEL);
+	waits = kvcalloc(wait_count, sizeof(*waits), GFP_KERNEL);
 	if (!waits)
 		return -ENOMEM;
 
 	if (copy_from_user(waits, u64_to_user_ptr(wait_ptr),
 			   wait_count * sizeof(*waits))) {
-		kfree(waits);
+		kvfree(waits);
 		return -EFAULT;
 	}
 
@@ -1593,8 +1744,9 @@ static int nvk_wait_syncobjs(struct drm_file *file, u64 wait_ptr, u32 wait_count
 		ret = drm_syncobj_find_fence(file, waits[i].handle, point,
 					     0, &fence);
 		if (ret == 0 && fence) {
-			long wrc = dma_fence_wait_timeout(fence, true,
-							  msecs_to_jiffies(10000));
+			long wrc = dma_fence_wait_timeout(
+				fence, true,
+				msecs_to_jiffies(max_t(u32, job_timeout_ms, 100U)));
 			dma_fence_put(fence);
 			if (wrc <= 0) {
 				ret = (wrc == 0) ? -ETIMEDOUT : (int)wrc;
@@ -1607,7 +1759,7 @@ static int nvk_wait_syncobjs(struct drm_file *file, u64 wait_ptr, u32 wait_count
 		}
 	}
 
-	kfree(waits);
+	kvfree(waits);
 	return ret;
 }
 
@@ -1625,7 +1777,7 @@ static int nvk_ioctl_vm_bind(struct drm_device *dev, void *data,
 
 	if (!fpriv->vm_init || !fpriv->hw_vas_id)
 		return -EINVAL;
-	if (req->op_count > 1024)
+	if (req->op_count > NVK_MAX_VM_BIND_OPS)
 		return -EINVAL;
 
 	if (req->op_count > 0) {
@@ -1828,18 +1980,8 @@ static int nvk_ioctl_channel_free(struct drm_device *dev, void *data,
 	if (!ch)
 		return -ENOENT;
 
-	if (ch->exec_entity_ready) {
-		drm_sched_entity_destroy(&ch->exec_entity);
-		ch->exec_entity_ready = false;
-	}
-	if (fence) {
-		dma_fence_wait(fence, false);
-		dma_fence_put(fence);
-	}
-	if (ch->hw_chan_id)
-		nv_rs_nvk_chan_destroy(ndev->gpu_id, ch->hw_chan_id);
-
 	NVK_LOG("CHANNEL_FREE chan=%d hw_chan=%u\n", req->channel, ch->hw_chan_id);
+	nvk_drain_and_destroy_chan(ndev, ch, fence);
 	kfree(ch);
 	return 0;
 }
@@ -1910,6 +2052,7 @@ static int nvk_ensure_hw_chan(struct nv_rs_nvk_file *fpriv,
 		       ch->id, ch->engine_mask, ret);
 		return ret;
 	}
+	nvk_chan_clear_poisoned(fpriv->ndev, ch->hw_chan_id);
 	NVK_LOG("HW_CHAN_CREATED chan=%d -> hw_chan=%u mask=0x%x\n",
 		ch->id, ch->hw_chan_id, ch->engine_mask);
 	return 0;
@@ -1926,8 +2069,9 @@ static int nvk_ioctl_exec(struct drm_device *dev, void *data,
 	struct nvk_sched_job *job = NULL;
 	struct nvk_sig_prep sigs;
 	struct nv_rs_nvk_chan *ch;
+	struct nv_rs_nvk_vma *vma;
 	struct dma_fence *finished;
-	u32 hw_chan_id = 0, i;
+	u32 hw_chan_id = 0, credits, i;
 	int ret;
 
 	memset(&sigs, 0, sizeof(sigs));
@@ -1980,6 +2124,11 @@ static int nvk_ioctl_exec(struct drm_device *dev, void *data,
 		goto out_free;
 	}
 	hw_chan_id = ch->hw_chan_id;
+	if (nvk_chan_is_poisoned(ndev, hw_chan_id)) {
+		mutex_unlock(&fpriv->lock);
+		ret = -ECANCELED;
+		goto out_free;
+	}
 
 	job->is_bind = false;
 	job->ndev = ndev;
@@ -1988,7 +2137,11 @@ static int nvk_ioctl_exec(struct drm_device *dev, void *data,
 	job->pushes = kpushes;
 	job->push_count = req->push_count;
 
-	ret = drm_sched_job_init(&job->base, &ch->exec_entity, 1, fpriv,
+	/* Charge at least 4 credits per job against NVK_EXEC_CREDIT_LIMIT (2048):
+	 *   - max concurrent jobs <= 512 < PB_SLOTS (736)
+	 *   - max concurrent GPFIFO entries <= 2048 < GPFIFO_ENTRIES (4096) */
+	credits = max_t(u32, req->push_count + 1, 4U);
+	ret = drm_sched_job_init(&job->base, &ch->exec_entity, credits, fpriv,
 				 file->client_id);
 	if (ret) {
 		mutex_unlock(&fpriv->lock);
@@ -2000,6 +2153,19 @@ static int nvk_ioctl_exec(struct drm_device *dev, void *data,
 		drm_sched_job_cleanup(&job->base);
 		mutex_unlock(&fpriv->lock);
 		goto out_free;
+	}
+
+	/* Honor implicit dma_resv producer fences on imported PRIME buffers. */
+	list_for_each_entry(vma, &fpriv->vmas, link) {
+		if (vma->obj && to_nvk_gem(vma->obj)->imported) {
+			ret = drm_sched_job_add_implicit_dependencies(
+				&job->base, vma->obj, false);
+			if (ret) {
+				drm_sched_job_cleanup(&job->base);
+				mutex_unlock(&fpriv->lock);
+				goto out_free;
+			}
+		}
 	}
 
 	/* Also depend on any pending async VM_BINDs on this file's VM. */
@@ -2021,6 +2187,20 @@ static int nvk_ioctl_exec(struct drm_device *dev, void *data,
 	finished = dma_fence_get(&job->base.s_fence->finished);
 	nvk_sig_prep_attach(&sigs, finished);
 	nvk_sig_prep_fini(&sigs);
+
+	/* Attach completion fence to mapped shared/exported dma-bufs for implicit sync
+	 * (Xwayland, Gamescope, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, GEM_CPU_PREP). */
+	list_for_each_entry(vma, &fpriv->vmas, link) {
+		if (vma->obj && to_nvk_gem(vma->obj)->shared) {
+			struct dma_resv *resv = vma->obj->resv;
+
+			dma_resv_lock(resv, NULL);
+			if (dma_resv_reserve_fences(resv, 1) == 0)
+				dma_resv_add_fence(resv, finished,
+						   DMA_RESV_USAGE_WRITE);
+			dma_resv_unlock(resv);
+		}
+	}
 
 	dma_fence_put(ch->last_fence);
 	ch->last_fence = finished; /* transfers ref */
@@ -2080,7 +2260,8 @@ static int nvk_handle_nvif(struct drm_file *file, unsigned int cmd,
 			u32 oclass = (u32)nw->oclass;
 
 			if (hdr->route == 0xff && hdr->token != 0 &&
-			    oclass != NVIF_CLASS_NV_DEVICE && oclass != 0xcfb0) {
+			    oclass != NVIF_CLASS_NV_DEVICE &&
+			    (oclass & 0xff) != 0xb0) {
 				struct nv_rs_nvk_chan *ch;
 
 				mutex_lock(&fpriv->lock);
@@ -2137,21 +2318,33 @@ static int nvk_handle_nvif(struct drm_file *file, unsigned int cmd,
 	case NVIF_IOCTL_V0_SCLASS: {
 		struct nvif_ioctl_sclass_v0_hdr *sc;
 		struct nvif_ioctl_sclass_oclass_v0 *ent;
-		static const s32 gr_classes[] = {
-			(s32)0x8000000e,
-			0xcd40,
-			0x902d,
-			0xce97,
-			0xcec0,
-			0xcab5,
-		};
-		static const s32 ce_classes[] = {
-			(s32)0x8000000e,
-			0xcab5,
-		};
-		const s32 *list = gr_classes;
-		u32 list_n = ARRAY_SIZE(gr_classes);
+		s32 gr_classes[6];
+		s32 ce_classes[2];
+		const s32 *list;
+		u32 list_n;
 		u32 cap, n, i;
+
+		if (ndev->info_live && ndev->info.class_3d) {
+			gr_classes[0] = (s32)0x8000000e;
+			gr_classes[1] = (s32)ndev->info.class_i2m;
+			gr_classes[2] = (s32)ndev->info.class_2d;
+			gr_classes[3] = (s32)ndev->info.class_3d;
+			gr_classes[4] = (s32)ndev->info.class_compute;
+			gr_classes[5] = (s32)ndev->info.class_copy;
+			ce_classes[0] = (s32)0x8000000e;
+			ce_classes[1] = (s32)ndev->info.class_copy;
+		} else {
+			gr_classes[0] = (s32)0x8000000e;
+			gr_classes[1] = 0xcd40;
+			gr_classes[2] = 0x902d;
+			gr_classes[3] = 0xce97;
+			gr_classes[4] = 0xcec0;
+			gr_classes[5] = 0xcab5;
+			ce_classes[0] = (s32)0x8000000e;
+			ce_classes[1] = 0xcab5;
+		}
+		list = gr_classes;
+		list_n = ARRAY_SIZE(gr_classes);
 
 		if (hdr->route == 0xff && hdr->token != 0) {
 			struct nv_rs_nvk_chan *ch;
@@ -2278,13 +2471,14 @@ static void nvk_destroy_device(struct nv_rs_nvk_dev *ndev)
 		destroy_workqueue(ndev->poll_wq);
 		ndev->poll_wq = NULL;
 	}
-	pr_info("nvidia_rs_nvk: gpu_id=0x%x fence_stats irq_events=%lld irq_signals=%lld fast_signals=%lld watchdog_signals=%lld poll_signals=%lld\n",
+	pr_info("nvidia_rs_nvk: gpu_id=0x%x fence_stats irq_events=%lld irq_signals=%lld fast_signals=%lld watchdog_signals=%lld poll_signals=%lld hang_recoveries=%lld\n",
 		ndev->gpu_id,
 		(long long)atomic64_read(&ndev->irq_events),
 		(long long)atomic64_read(&ndev->irq_signals),
 		(long long)atomic64_read(&ndev->fast_signals),
 		(long long)atomic64_read(&ndev->watchdog_signals),
-		(long long)atomic64_read(&ndev->poll_signals));
+		(long long)atomic64_read(&ndev->poll_signals),
+		(long long)atomic64_read(&ndev->hang_recoveries));
 	if (ndev->drm) {
 		drm_dev_put(ndev->drm);
 		ndev->drm = NULL;
@@ -2360,9 +2554,19 @@ static int __init nvk_bridge_init(void)
 		decode_chip_identity(ndev->caps.boot0, &ndev->chipset,
 				     &ndev->revision, &ndev->nvif_family,
 				     ndev->chip_name);
-		ndev->vram_total = ndev->caps.bar1_size ?
-				   ndev->caps.bar1_size : (16ULL << 30);
+		if (nv_rs_nvk_get_gpu_info(ndev->gpu_id, &ndev->info) == 0) {
+			ndev->info_live = true;
+		}
+		if (ndev->info_live && ndev->info.vram_usable) {
+			ndev->vram_total = ndev->info.vram_usable;
+		} else if (ndev->info_live && ndev->info.vram_total) {
+			ndev->vram_total = ndev->info.vram_total;
+		} else {
+			ndev->vram_total = ndev->caps.bar1_size ?
+					   ndev->caps.bar1_size : (16ULL << 30);
+		}
 		atomic64_set(&ndev->vram_used, 0);
+		bitmap_zero(ndev->poisoned_chans, NVK_MAX_HW_CHANS);
 		ndev->fence_ctx = dma_fence_context_alloc(1);
 		atomic64_set(&ndev->fence_seqno, 0);
 		spin_lock_init(&ndev->fence_lock);
@@ -2373,6 +2577,7 @@ static int __init nvk_bridge_init(void)
 		atomic64_set(&ndev->fast_signals, 0);
 		atomic64_set(&ndev->watchdog_signals, 0);
 		atomic64_set(&ndev->poll_signals, 0);
+		atomic64_set(&ndev->hang_recoveries, 0);
 
 		nvk_init_zcull_info(ndev);
 
@@ -2389,11 +2594,13 @@ static int __init nvk_bridge_init(void)
 				ndev->gpu_id);
 		}
 		{
+			unsigned long sched_to =
+				msecs_to_jiffies(max_t(u32, job_timeout_ms, 100U));
 			struct drm_sched_init_args exec_args = {
 				.ops          = &nvk_sched_ops,
 				.num_rqs      = DRM_SCHED_PRIORITY_COUNT,
-				.credit_limit = 64,
-				.timeout      = msecs_to_jiffies(10000),
+				.credit_limit = NVK_EXEC_CREDIT_LIMIT,
+				.timeout      = sched_to,
 				.name         = "nvidia_rs_nvk_exec",
 				.dev          = &ndev->pdev->dev,
 			};
@@ -2401,7 +2608,7 @@ static int __init nvk_bridge_init(void)
 				.ops          = &nvk_sched_ops,
 				.num_rqs      = DRM_SCHED_PRIORITY_COUNT,
 				.credit_limit = 64,
-				.timeout      = msecs_to_jiffies(10000),
+				.timeout      = sched_to,
 				.name         = "nvidia_rs_nvk_bind",
 				.dev          = &ndev->pdev->dev,
 			};
@@ -2442,14 +2649,21 @@ static int __init nvk_bridge_init(void)
 		mutex_unlock(&nvk_dev_list_lock);
 		registered++;
 
-		pr_info("nvidia_rs_nvk: registered DRM \"%s\" %d.%d.%d for gpu_id=0x%x chip=%s (0x%x rev 0x%02x) pci=%04x:%02x:%02x.%u bar1=%llu MiB irq=%d zcull=%s(%ux%u aliquots=%u ctxsw=%u)\n",
+		pr_info("nvidia_rs_nvk: registered DRM \"%s\" %d.%d.%d for gpu_id=0x%x chip=%s (0x%x rev 0x%02x) pci=%04x:%02x:%02x.%u vram=%llu/%llu MiB bar1=%llu MiB gu=0x%x cls=%x/%x/%x/%x irq=%d zcull=%s(%ux%u aliquots=%u ctxsw=%u)\n",
 			nvk_drm_driver.name, nvk_drm_driver.major,
 			nvk_drm_driver.minor, nvk_drm_driver.patchlevel,
 			ndev->gpu_id, ndev->chip_name, ndev->chipset,
 			ndev->revision, infos[i].pci_info.domain,
 			infos[i].pci_info.bus, infos[i].pci_info.slot,
 			infos[i].pci_info.function,
+			ndev->vram_total >> 20,
+			ndev->info_live ? (ndev->info.vram_total >> 20) : (ndev->vram_total >> 20),
 			ndev->caps.bar1_size >> 20,
+			ndev->info_live ? ndev->info.graph_units : 0,
+			ndev->info_live ? ndev->info.class_3d : 0,
+			ndev->info_live ? ndev->info.class_compute : 0,
+			ndev->info_live ? ndev->info.class_copy : 0,
+			ndev->info_live ? ndev->info.class_i2m : 0,
 			(int)ndev->irq_registered,
 			ndev->zcull_live ? "live" : "fallback",
 			ndev->zcull.width_align_pixels,
@@ -2483,4 +2697,4 @@ module_exit(nvk_bridge_exit);
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_AUTHOR("arete / nvdriver lab");
 MODULE_DESCRIPTION("Decoupled NVK (Nouveau 1.4.3 VM_BIND/EXEC/PRIME) companion DRM bridge for nvidia_rs");
-MODULE_VERSION("0.4.0");
+MODULE_VERSION("0.5.0");
