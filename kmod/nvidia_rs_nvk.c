@@ -156,6 +156,11 @@ static bool trace_ioctls;
 module_param(trace_ioctls, bool, 0644);
 MODULE_PARM_DESC(trace_ioctls, "Log NVK bridge ioctl calls to dmesg (default 0)");
 
+static char *only_bdf;
+module_param(only_bdf, charp, 0444);
+MODULE_PARM_DESC(only_bdf,
+		 "Optional comma-separated PCI BDF allowlist (e.g. \"0000:0d:00.0\" or \"0c:00.0,0d:00.0\"); empty binds all GPUs");
+
 #define NVK_LOG(fmt, ...) \
 	do { if (trace_ioctls) pr_info("nvidia_rs_nvk: " fmt, ##__VA_ARGS__); } while (0)
 
@@ -2498,6 +2503,42 @@ static void nvk_destroy_device(struct nv_rs_nvk_dev *ndev)
 	kfree(ndev);
 }
 
+static bool nvk_bdf_allowed(u32 domain, u8 bus, u8 slot, u8 function)
+{
+	char full[24], short_bdf[16];
+	const char *p = only_bdf;
+
+	if (!p || !*p)
+		return true;
+
+	snprintf(full, sizeof(full), "%04x:%02x:%02x.%u",
+		 domain, bus, slot, function);
+	snprintf(short_bdf, sizeof(short_bdf), "%02x:%02x.%u",
+		 bus, slot, function);
+
+	while (*p) {
+		const char *tok, *end;
+		size_t len;
+
+		while (*p == ' ' || *p == '\t' || *p == ',')
+			p++;
+		if (!*p)
+			break;
+		tok = p;
+		while (*p && *p != ',')
+			p++;
+		end = p;
+		while (end > tok && (end[-1] == ' ' || end[-1] == '\t'))
+			end--;
+		len = (size_t)(end - tok);
+		if ((len == strlen(full) && strncasecmp(tok, full, len) == 0) ||
+		    (len == strlen(short_bdf) &&
+		     strncasecmp(tok, short_bdf, len) == 0))
+			return true;
+	}
+	return false;
+}
+
 static int __init nvk_bridge_init(void)
 {
 	struct nv_rs_modeset_gpu_info *infos;
@@ -2518,6 +2559,18 @@ static int __init nvk_bridge_init(void)
 		struct nv_rs_nvk_dev *ndev;
 		void *sp = NULL;
 		int ret;
+
+		if (!nvk_bdf_allowed(infos[i].pci_info.domain,
+				     infos[i].pci_info.bus,
+				     infos[i].pci_info.slot,
+				     infos[i].pci_info.function)) {
+			pr_info("nvidia_rs_nvk: skipping pci=%04x:%02x:%02x.%u (filtered by only_bdf=\"%s\")\n",
+				infos[i].pci_info.domain,
+				infos[i].pci_info.bus,
+				infos[i].pci_info.slot,
+				infos[i].pci_info.function, only_bdf);
+			continue;
+		}
 
 		ndev = kzalloc(sizeof(*ndev), GFP_KERNEL);
 		if (!ndev)
