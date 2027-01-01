@@ -32,6 +32,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/dma-resv.h>
 #include <linux/highmem.h>
+#include <linux/interval_tree_generic.h>
 #include <linux/io.h>
 #include <linux/iosys-map.h>
 #include <linux/idr.h>
@@ -240,6 +241,7 @@ struct nv_rs_nvk_dev {
 	char chip_name[16];
 	u64 vram_total;
 	atomic64_t vram_used;
+	atomic_t shared_gen; /* counts dma-buf exports; see nvk_refresh_shared_vmas() */
 	bool gpu_opened;
 	struct drm_gpu_scheduler exec_sched;
 	struct drm_gpu_scheduler bind_sched;
@@ -336,6 +338,9 @@ struct nv_rs_nvk_gem {
 
 struct nv_rs_nvk_vma {
 	struct list_head link;
+	struct list_head shared_link; /* on fpriv->shared_vmas, or empty */
+	struct rb_node rb;
+	u64 subtree_last;
 	u64 addr;
 	u64 range;
 	u64 bo_offset;
@@ -343,6 +348,12 @@ struct nv_rs_nvk_vma {
 	u32 pte_kind;
 	bool sparse;
 };
+
+#define NVK_VMA_START(vma) ((vma)->addr)
+#define NVK_VMA_LAST(vma)  ((vma)->addr + (vma)->range - 1)
+INTERVAL_TREE_DEFINE(struct nv_rs_nvk_vma, rb, u64, subtree_last,
+		     NVK_VMA_START, NVK_VMA_LAST, static __maybe_unused,
+		     nvk_vma_it)
 
 struct nv_rs_nvk_chan {
 	int id;
@@ -361,6 +372,9 @@ struct nv_rs_nvk_file {
 	u64 kernel_managed_addr;
 	u64 kernel_managed_size;
 	struct list_head vmas;
+	struct rb_root_cached vma_tree; /* the same VMAs by address */
+	struct list_head shared_vmas;   /* those whose BO has a dma-buf */
+	int shared_gen;                 /* ndev->shared_gen shared_vmas was built at */
 	struct idr chans;
 	struct drm_sched_entity bind_entity;
 	bool bind_entity_ready;
@@ -594,7 +608,9 @@ static struct dma_buf *nvk_gem_prime_export(struct drm_gem_object *obj,
 {
 	struct nv_rs_nvk_gem *bo = to_nvk_gem(obj);
 
-	bo->shared = true;
+	WRITE_ONCE(bo->shared, true);
+	/* Full barrier: an EXEC that sees the new count also sees the flag. */
+	atomic_inc_return(&bo->ndev->shared_gen);
 	if (bo->is_vram) {
 		DEFINE_DMA_BUF_EXPORT_INFO(exp_info);
 
@@ -754,6 +770,9 @@ static int nvk_drm_open(struct drm_device *dev, struct drm_file *file)
 	fpriv->ndev = ndev;
 	mutex_init(&fpriv->lock);
 	INIT_LIST_HEAD(&fpriv->vmas);
+	INIT_LIST_HEAD(&fpriv->shared_vmas);
+	fpriv->vma_tree = RB_ROOT_CACHED;
+	fpriv->shared_gen = atomic_read(&ndev->shared_gen);
 	INIT_LIST_HEAD(&fpriv->pending_binds);
 	idr_init(&fpriv->chans);
 
@@ -1630,21 +1649,58 @@ static void nvk_hw_fence_wait_work(struct work_struct *work)
 }
 
 /* Split, trim, or delete any existing VMA overlapping [addr, addr + range). */
+static void nvk_vma_insert(struct nv_rs_nvk_file *fpriv,
+			   struct nv_rs_nvk_vma *vma)
+{
+	list_add_tail(&vma->link, &fpriv->vmas);
+	nvk_vma_it_insert(vma, &fpriv->vma_tree);
+	INIT_LIST_HEAD(&vma->shared_link);
+	if (vma->obj && READ_ONCE(to_nvk_gem(vma->obj)->shared))
+		list_add_tail(&vma->shared_link, &fpriv->shared_vmas);
+}
+
+/* Changes the extent of a VMA that is in the tree, which is keyed by it. */
+static void nvk_vma_resize(struct nv_rs_nvk_file *fpriv,
+			   struct nv_rs_nvk_vma *vma, u64 addr, u64 range)
+{
+	nvk_vma_it_remove(vma, &fpriv->vma_tree);
+	vma->addr = addr;
+	vma->range = range;
+	nvk_vma_it_insert(vma, &fpriv->vma_tree);
+}
+
+/* Picks up BOs exported since the list was built, after they were mapped. */
+static void nvk_refresh_shared_vmas(struct nv_rs_nvk_file *fpriv)
+{
+	int gen = atomic_read_acquire(&fpriv->ndev->shared_gen);
+	struct nv_rs_nvk_vma *vma;
+
+	lockdep_assert_held(&fpriv->lock);
+	if (gen == fpriv->shared_gen)
+		return;
+	list_for_each_entry(vma, &fpriv->vmas, link) {
+		if (vma->obj && list_empty(&vma->shared_link) &&
+		    READ_ONCE(to_nvk_gem(vma->obj)->shared))
+			list_add_tail(&vma->shared_link, &fpriv->shared_vmas);
+	}
+	fpriv->shared_gen = gen;
+}
+
 static int nvk_vma_punch_hole(struct nv_rs_nvk_file *fpriv, u64 addr, u64 range)
 {
-	struct nv_rs_nvk_vma *vma, *tmp;
+	struct nv_rs_nvk_vma *vma;
 	u64 end = addr + range;
 
-	list_for_each_entry_safe(vma, tmp, &fpriv->vmas, link) {
+	/* Each pass leaves the VMA it found outside [addr, end). */
+	while ((vma = nvk_vma_it_iter_first(&fpriv->vma_tree, addr, end - 1))) {
 		u64 v_start = vma->addr;
 		u64 v_end = vma->addr + vma->range;
 
-		if (v_end <= addr || v_start >= end)
-			continue;
-
 		if (addr <= v_start && end >= v_end) {
 			/* Fully covered: drop VMA */
+			nvk_vma_it_remove(vma, &fpriv->vma_tree);
 			list_del(&vma->link);
+			list_del(&vma->shared_link);
 			if (vma->obj)
 				drm_gem_object_put(vma->obj);
 			kfree(vma);
@@ -1663,19 +1719,16 @@ static int nvk_vma_punch_hole(struct nv_rs_nvk_file *fpriv, u64 addr, u64 range)
 				drm_gem_object_get(right->obj);
 			right->pte_kind = vma->pte_kind;
 			right->sparse = vma->sparse;
-			vma->range = addr - v_start;
-			list_add(&right->link, &vma->link);
+			nvk_vma_resize(fpriv, vma, v_start, addr - v_start);
+			nvk_vma_insert(fpriv, right);
 		} else if (addr <= v_start) {
 			/* Trim left portion */
-			u64 trim = end - v_start;
-
-			vma->addr = end;
-			vma->range -= trim;
 			if (vma->obj)
-				vma->bo_offset += trim;
+				vma->bo_offset += end - v_start;
+			nvk_vma_resize(fpriv, vma, end, v_end - end);
 		} else {
 			/* Trim right portion */
-			vma->range = addr - v_start;
+			nvk_vma_resize(fpriv, vma, v_start, addr - v_start);
 		}
 	}
 	return 0;
@@ -1834,7 +1887,7 @@ static int nvk_exec_vm_bind_ops(struct nv_rs_nvk_file *fpriv,
 				objs[i] = NULL;
 			vma->pte_kind = pte_kind;
 			vma->sparse = is_sparse;
-			list_add_tail(&vma->link, &fpriv->vmas);
+			nvk_vma_insert(fpriv, vma);
 		} else if (op->op == DRM_NOUVEAU_VM_BIND_OP_UNMAP) {
 			ret = nv_rs_nvk_vas_unmap(ndev->gpu_id, fpriv->hw_vas_id,
 						  op->addr, op->range,
@@ -2662,8 +2715,9 @@ static int nvk_ioctl_exec(struct drm_device *dev, void *data,
 	}
 
 	/* Honor implicit dma_resv producer fences on imported PRIME buffers. */
-	list_for_each_entry(vma, &fpriv->vmas, link) {
-		if (vma->obj && to_nvk_gem(vma->obj)->imported) {
+	nvk_refresh_shared_vmas(fpriv);
+	list_for_each_entry(vma, &fpriv->shared_vmas, shared_link) {
+		if (to_nvk_gem(vma->obj)->imported) {
 			ret = drm_sched_job_add_implicit_dependencies(
 				&job->base, vma->obj, false);
 			if (ret) {
@@ -2696,16 +2750,13 @@ static int nvk_ioctl_exec(struct drm_device *dev, void *data,
 
 	/* Attach completion fence to mapped shared/exported dma-bufs for implicit sync
 	 * (Xwayland, Gamescope, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, GEM_CPU_PREP). */
-	list_for_each_entry(vma, &fpriv->vmas, link) {
-		if (vma->obj && to_nvk_gem(vma->obj)->shared) {
-			struct dma_resv *resv = vma->obj->resv;
+	list_for_each_entry(vma, &fpriv->shared_vmas, shared_link) {
+		struct dma_resv *resv = vma->obj->resv;
 
-			dma_resv_lock(resv, NULL);
-			if (dma_resv_reserve_fences(resv, 1) == 0)
-				dma_resv_add_fence(resv, finished,
-						   DMA_RESV_USAGE_WRITE);
-			dma_resv_unlock(resv);
-		}
+		dma_resv_lock(resv, NULL);
+		if (dma_resv_reserve_fences(resv, 1) == 0)
+			dma_resv_add_fence(resv, finished, DMA_RESV_USAGE_WRITE);
+		dma_resv_unlock(resv);
 	}
 
 	dma_fence_put(ch->last_fence);
