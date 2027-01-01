@@ -1792,8 +1792,28 @@ static struct dma_fence *nvk_sched_run_job(struct drm_sched_job *sjob)
 	if (!hf)
 		return ERR_PTR(-ENOMEM);
 
-	ret = nv_rs_nvk_chan_exec(ndev->gpu_id, job->hw_chan_id, job->pushes,
-				  job->push_count, &seq);
+	{
+		u64 retry_deadline = ktime_get_ns() +
+			(u64)max_t(u32, job_timeout_ms, 100U) * 1000000ULL;
+
+		for (;;) {
+			if (nvk_chan_is_poisoned(ndev, job->hw_chan_id)) {
+				ret = -ECANCELED;
+				break;
+			}
+			ret = nv_rs_nvk_chan_exec(ndev->gpu_id, job->hw_chan_id,
+						  job->pushes, job->push_count, &seq);
+			if (ret != -EAGAIN)
+				break;
+			if (ktime_get_ns() >= retry_deadline) {
+				pr_err("nvidia_rs_nvk: async EXEC hw_chan=%u ring full for %ums\n",
+				       job->hw_chan_id, job_timeout_ms);
+				ret = -ETIMEDOUT;
+				break;
+			}
+			usleep_range(50, 200);
+		}
+	}
 	if (ret) {
 		if (ret != -ECANCELED)
 			pr_err("nvidia_rs_nvk: async EXEC hw_chan=%u pushes=%u failed: %d\n",
