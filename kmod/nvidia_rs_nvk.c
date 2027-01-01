@@ -415,7 +415,11 @@ static vm_fault_t nvk_gem_fault(struct vm_fault *vmf)
 	unsigned long page_off;
 	vm_fault_t ret;
 
-	page_off = (vmf->address - vma->vm_start) >> PAGE_SHIFT;
+	unsigned long base_pgoff = drm_vma_node_start(&obj->vma_node);
+	unsigned long sub_pgoff = (vma->vm_pgoff >= base_pgoff) ?
+				  (vma->vm_pgoff - base_pgoff) : 0;
+
+	page_off = sub_pgoff + ((vmf->address - vma->vm_start) >> PAGE_SHIFT);
 	if (page_off >= (obj->size >> PAGE_SHIFT))
 		return VM_FAULT_SIGBUS;
 
@@ -2785,13 +2789,47 @@ static long nvk_drm_ioctl(struct file *filp, unsigned int cmd,
 	return drm_ioctl(filp, cmd, arg);
 }
 
+static int nvk_drm_mmap(struct file *filp, struct vm_area_struct *vma)
+{
+	struct drm_file *priv = filp->private_data;
+	struct drm_device *dev = priv->minor->dev;
+	struct drm_vma_offset_node *node;
+	struct drm_gem_object *obj = NULL;
+	int ret;
+
+	if (drm_dev_is_unplugged(dev))
+		return -ENODEV;
+
+	drm_vma_offset_lock_lookup(dev->vma_offset_manager);
+	node = drm_vma_offset_lookup_locked(dev->vma_offset_manager,
+					    vma->vm_pgoff, vma_pages(vma));
+	if (likely(node)) {
+		obj = container_of(node, struct drm_gem_object, vma_node);
+		if (!kref_get_unless_zero(&obj->refcount))
+			obj = NULL;
+	}
+	drm_vma_offset_unlock_lookup(dev->vma_offset_manager);
+
+	if (!obj)
+		return -EINVAL;
+
+	if (!drm_vma_node_is_allowed(node, priv)) {
+		drm_gem_object_put(obj);
+		return -EACCES;
+	}
+
+	ret = drm_gem_mmap_obj(obj, obj->size, vma);
+	drm_gem_object_put(obj);
+	return ret;
+}
+
 static const struct file_operations nvk_drm_fops = {
 	.owner          = THIS_MODULE,
 	.open           = drm_open,
 	.release        = drm_release,
 	.unlocked_ioctl = nvk_drm_ioctl,
 	.compat_ioctl   = drm_compat_ioctl,
-	.mmap           = drm_gem_mmap,
+	.mmap           = nvk_drm_mmap,
 	.poll           = drm_poll,
 	.read           = drm_read,
 	.llseek         = noop_llseek,
