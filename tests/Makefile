@@ -5,7 +5,7 @@ VK_CFLAGS ?=
 VK_LDFLAGS ?= -lvulkan
 GLSLANG ?= glslangValidator
 
-DRM_BINS := nvk_async_sched_test nvk_sparse_vmbind_test nvk_prime_probe nvk_v050_torture
+DRM_BINS := nvk_async_sched_test nvk_sparse_vmbind_test nvk_prime_probe nvk_v050_torture nvk_bind_overlap_test
 VK_BINS  := nvk_vulkan_smoke nvk_irq_lat_bench nvk_p2p_shader_test nvk_p2p_bw_bench
 SPVS     := shaders/p2p_write.spv shaders/p2p_read.spv shaders/p2p_bw.spv
 
@@ -30,6 +30,9 @@ nvk_prime_probe: nvk_prime_probe.c
 
 nvk_v050_torture: nvk_v050_torture.c
 	$(CC) $(CFLAGS) $< -o $@
+
+nvk_bind_overlap_test: nvk_bind_overlap_test.c
+	$(CC) $(CFLAGS) $< -lpthread -o $@
 
 nvk_vulkan_smoke: nvk_vulkan_smoke.c
 	$(CC) $(CFLAGS) $(VK_CFLAGS) $< -ldl -lm -o $@

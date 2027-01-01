@@ -19,6 +19,8 @@ tests/nvk_async_sched_test
 tests/nvk_sparse_vmbind_test
 tests/nvk_irq_lat_bench
 tests/nvk_prime_probe
+tests/nvk_v050_torture
+tests/nvk_bind_overlap_test
 tests/nvk_p2p_shader_test
 tests/nvk_p2p_bw_bench
 tests/shaders/*.spv

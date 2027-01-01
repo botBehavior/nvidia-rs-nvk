@@ -365,6 +365,18 @@ struct nv_rs_nvk_file {
 	struct drm_sched_entity bind_entity;
 	bool bind_entity_ready;
 	struct dma_fence *last_bind_fence;
+	struct list_head pending_binds; /* nvk_pending_bind, submission order; under lock */
+};
+
+/* VA ranges of a queued async VM_BIND, kept until its finished fence signals. */
+struct nvk_pending_bind {
+	struct list_head link;
+	struct dma_fence *finished;
+	u32 count;
+	struct {
+		u64 addr;
+		u64 range;
+	} va[] __counted_by(count);
 };
 
 static DEFINE_MUTEX(nvk_dev_list_lock);
@@ -742,6 +754,7 @@ static int nvk_drm_open(struct drm_device *dev, struct drm_file *file)
 	fpriv->ndev = ndev;
 	mutex_init(&fpriv->lock);
 	INIT_LIST_HEAD(&fpriv->vmas);
+	INIT_LIST_HEAD(&fpriv->pending_binds);
 	idr_init(&fpriv->chans);
 
 	if (ndev->bind_sched_ready) {
@@ -763,6 +776,7 @@ static int nvk_drm_open(struct drm_device *dev, struct drm_file *file)
 
 static void nvk_cancel_chan_fences(struct nv_rs_nvk_dev *ndev, u32 hw_chan_id,
 				   int err);
+static void nvk_pending_binds_prune(struct nv_rs_nvk_file *fpriv, bool all);
 
 static inline bool nvk_chan_is_poisoned(struct nv_rs_nvk_dev *ndev,
 					u32 hw_chan_id)
@@ -869,6 +883,7 @@ static void nvk_drm_postclose(struct drm_device *dev, struct drm_file *file)
 	}
 
 	mutex_lock(&fpriv->lock);
+	nvk_pending_binds_prune(fpriv, true);
 	if (fpriv->hw_vas_id) {
 		nv_rs_nvk_vas_destroy(ndev->gpu_id, fpriv->hw_vas_id);
 		fpriv->hw_vas_id = 0;
@@ -1666,6 +1681,76 @@ static int nvk_vma_punch_hole(struct nv_rs_nvk_file *fpriv, u64 addr, u64 range)
 	return 0;
 }
 
+static struct nvk_pending_bind *
+nvk_pending_bind_alloc(const struct drm_nouveau_vm_bind_op *ops, u32 count)
+{
+	struct nvk_pending_bind *pb;
+	u32 i;
+
+	pb = kvzalloc(struct_size(pb, va, count), GFP_KERNEL);
+	if (!pb)
+		return NULL;
+	pb->count = count;
+	for (i = 0; i < count; i++) {
+		pb->va[i].addr = ops[i].addr;
+		pb->va[i].range = ops[i].range;
+	}
+	return pb;
+}
+
+/* Caller holds fpriv->lock, or is the last user of fpriv. */
+static void nvk_pending_binds_prune(struct nv_rs_nvk_file *fpriv, bool all)
+{
+	struct nvk_pending_bind *pb, *tmp;
+
+	list_for_each_entry_safe(pb, tmp, &fpriv->pending_binds, link) {
+		if (!all && !dma_fence_is_signaled(pb->finished))
+			break; /* one FIFO entity: later binds finish later */
+		list_del(&pb->link);
+		dma_fence_put(pb->finished);
+		kvfree(pb);
+	}
+}
+
+static bool nvk_pending_bind_overlaps(const struct nvk_pending_bind *pb,
+				      const struct drm_nouveau_vm_bind_op *ops,
+				      u32 op_count)
+{
+	u32 i, j;
+
+	for (i = 0; i < op_count; i++) {
+		for (j = 0; j < pb->count; j++) {
+			u64 a = ops[i].addr, b = pb->va[j].addr;
+
+			/* Written as differences so a wrapping addr + range cannot hide overlap. */
+			if (a >= b ? a - b < pb->va[j].range :
+				     b - a < ops[i].range)
+				return true;
+		}
+	}
+	return false;
+}
+
+/*
+ * Fence of the newest queued async bind that a synchronous bind must follow, or
+ * NULL. Binds of disjoint ranges commute, so a bind of fresh VA need not wait
+ * for a queued bind that is itself waiting on GPU work.
+ */
+static struct dma_fence *
+nvk_pending_bind_conflict(struct nv_rs_nvk_file *fpriv,
+			  const struct drm_nouveau_vm_bind_op *ops, u32 op_count)
+{
+	struct nvk_pending_bind *pb;
+
+	lockdep_assert_held(&fpriv->lock);
+	nvk_pending_binds_prune(fpriv, false);
+	list_for_each_entry_reverse(pb, &fpriv->pending_binds, link) {
+		if (nvk_pending_bind_overlaps(pb, ops, op_count))
+			return dma_fence_get(pb->finished);
+	}
+	return NULL;
+}
+
 static int nvk_exec_vm_bind_ops(struct nv_rs_nvk_file *fpriv,
 				const struct drm_nouveau_vm_bind_op *ops,
 				struct drm_gem_object **objs, u32 op_count)
@@ -2220,11 +2305,18 @@ static int nvk_ioctl_vm_bind(struct drm_device *dev, void *data,
 
 	if (run_async && fpriv->bind_entity_ready) {
 		struct nvk_sched_job *job;
+		struct nvk_pending_bind *pb;
 		struct nvk_sig_prep sigs;
 		struct dma_fence *finished;
 
+		pb = nvk_pending_bind_alloc(ops, req->op_count);
+		if (!pb) {
+			ret = -ENOMEM;
+			goto err_put_objs;
+		}
 		job = kzalloc(sizeof(*job), GFP_KERNEL);
 		if (!job) {
+			kvfree(pb);
 			ret = -ENOMEM;
 			goto err_put_objs;
 		}
@@ -2238,6 +2330,7 @@ static int nvk_ioctl_vm_bind(struct drm_device *dev, void *data,
 		ret = nvk_sig_prep_init(&sigs, file, req->sig_ptr, req->sig_count);
 		if (ret) {
 			kfree(job);
+			kvfree(pb);
 			goto err_put_objs;
 		}
 
@@ -2246,6 +2339,7 @@ static int nvk_ioctl_vm_bind(struct drm_device *dev, void *data,
 		if (ret) {
 			nvk_sig_prep_fini(&sigs);
 			kfree(job);
+			kvfree(pb);
 			goto err_put_objs;
 		}
 
@@ -2255,6 +2349,7 @@ static int nvk_ioctl_vm_bind(struct drm_device *dev, void *data,
 			drm_sched_job_cleanup(&job->base);
 			nvk_sig_prep_fini(&sigs);
 			kfree(job);
+			kvfree(pb);
 			goto err_put_objs;
 		}
 
@@ -2270,6 +2365,9 @@ static int nvk_ioctl_vm_bind(struct drm_device *dev, void *data,
 		mutex_lock(&fpriv->lock);
 		dma_fence_put(fpriv->last_bind_fence);
 		fpriv->last_bind_fence = finished; /* transfers ref */
+		nvk_pending_binds_prune(fpriv, false);
+		pb->finished = dma_fence_get(finished);
+		list_add_tail(&pb->link, &fpriv->pending_binds);
 		drm_sched_entity_push_job(&job->base);
 		mutex_unlock(&fpriv->lock);
 
@@ -2278,14 +2376,13 @@ static int nvk_ioctl_vm_bind(struct drm_device *dev, void *data,
 		return 0;
 	}
 
-	/* Synchronous VM_BIND: drain prior async binds first to preserve VM order. */
+	/* Synchronous VM_BIND: follow prior async binds of the same VA to preserve VM order. */
 	{
 		struct dma_fence *prev = NULL;
 		struct nvk_sig_prep sigs;
 
 		mutex_lock(&fpriv->lock);
-		if (fpriv->last_bind_fence)
-			prev = dma_fence_get(fpriv->last_bind_fence);
+		prev = nvk_pending_bind_conflict(fpriv, ops, req->op_count);
 		mutex_unlock(&fpriv->lock);
 		if (prev) {
 			dma_fence_wait(prev, false);
