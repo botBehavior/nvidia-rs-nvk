@@ -31,6 +31,7 @@
 #include <linux/dma-fence-chain.h>
 #include <linux/dma-mapping.h>
 #include <linux/dma-resv.h>
+#include <linux/highmem.h>
 #include <linux/io.h>
 #include <linux/iosys-map.h>
 #include <linux/idr.h>
@@ -288,9 +289,35 @@ struct nvk_sched_job {
 	struct nvk_hw_fence *hw_fence;
 };
 
+/* Optional BO domain-placement ioctl/getparam ABI (version 3, up to 32 BOs). */
+#ifndef NOUVEAU_GETPARAM_GEM_PLACE
+#define NOUVEAU_GETPARAM_GEM_PLACE       0x50564701ULL
+#define NOUVEAU_GETPARAM_PLACE_QUEUED    0x50564705ULL
+#define NOUVEAU_GEM_PLACE_VERSION        3ULL
+#define NOUVEAU_GEM_PLACE_MAX            32
+#define DRM_NOUVEAU_GEM_PLACE            0x5f
+
+struct drm_nouveau_gem_placement {
+	__u32 handle;
+	__u32 domain;
+	__s32 result;
+};
+
+struct drm_nouveau_gem_place {
+	__u32 count;
+	__u32 flags;
+	struct drm_nouveau_gem_placement entries[NOUVEAU_GEM_PLACE_MAX];
+};
+
+#define DRM_IOCTL_NOUVEAU_GEM_PLACE \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_NOUVEAU_GEM_PLACE, \
+		 struct drm_nouveau_gem_place)
+#endif
+
 struct nv_rs_nvk_gem {
 	struct drm_gem_object base;
 	struct nv_rs_nvk_dev *ndev;
+	struct mutex move_lock;
 	u32 domain;
 	u32 tile_mode;
 	u32 tile_flags;
@@ -386,23 +413,33 @@ static vm_fault_t nvk_gem_fault(struct vm_fault *vmf)
 	struct drm_gem_object *obj = vma->vm_private_data;
 	struct nv_rs_nvk_gem *bo = to_nvk_gem(obj);
 	unsigned long page_off;
+	vm_fault_t ret;
 
 	page_off = (vmf->address - vma->vm_start) >> PAGE_SHIFT;
 	if (page_off >= (obj->size >> PAGE_SHIFT))
 		return VM_FAULT_SIGBUS;
 
+	mutex_lock(&bo->move_lock);
 	if (bo->is_vram) {
 		unsigned long pfn;
 
-		if (!bo->bar1_mapped)
-			return VM_FAULT_SIGBUS;
-		pfn = (bo->bar1_phys >> PAGE_SHIFT) + page_off;
-		return vmf_insert_pfn(vma, vmf->address, pfn);
+		if (!bo->bar1_mapped) {
+			ret = VM_FAULT_SIGBUS;
+		} else {
+			pfn = (bo->bar1_phys >> PAGE_SHIFT) + page_off;
+			ret = vmf_insert_pfn_prot(
+				vma, vmf->address, pfn,
+				pgprot_writecombine(vma->vm_page_prot));
+		}
+	} else if (!bo->pages || page_off >= bo->page_count) {
+		ret = VM_FAULT_SIGBUS;
+	} else {
+		ret = vmf_insert_pfn_prot(vma, vmf->address,
+					  page_to_pfn(bo->pages[page_off]),
+					  vma->vm_page_prot);
 	}
-
-	if (!bo->pages || page_off >= bo->page_count)
-		return VM_FAULT_SIGBUS;
-	return vmf_insert_page(vma, vmf->address, bo->pages[page_off]);
+	mutex_unlock(&bo->move_lock);
+	return ret;
 }
 
 static const struct vm_operations_struct nvk_gem_vm_ops = {
@@ -414,18 +451,22 @@ static const struct vm_operations_struct nvk_gem_vm_ops = {
 static int nvk_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma)
 {
 	struct nv_rs_nvk_gem *bo = to_nvk_gem(obj);
+	int ret = 0;
 
+	mutex_lock(&bo->move_lock);
 	if (bo->is_vram) {
 		if (!bo->bar1_mapped)
-			return -EACCES;
-		vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
-		vma->vm_page_prot = pgprot_writecombine(vm_get_page_prot(vma->vm_flags));
+			ret = -EACCES;
 	} else {
 		if (!bo->pages)
-			return -EACCES;
-		vm_flags_set(vma, VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTDUMP);
-		vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
+			ret = -EACCES;
 	}
+	mutex_unlock(&bo->move_lock);
+	if (ret)
+		return ret;
+
+	vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
+	vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
 	vma->vm_ops = &nvk_gem_vm_ops;
 	return 0;
 }
@@ -604,6 +645,7 @@ static void nvk_gem_free(struct drm_gem_object *obj)
 	}
 
 	drm_gem_object_release(obj);
+	mutex_destroy(&bo->move_lock);
 	kfree(bo);
 }
 
@@ -637,6 +679,7 @@ nvk_gem_prime_import_sg_table(struct drm_device *dev,
 		return ERR_PTR(-ENOMEM);
 
 	bo->ndev = ndev;
+	mutex_init(&bo->move_lock);
 	bo->domain = NOUVEAU_GEM_DOMAIN_GART;
 	bo->imported = true;
 	bo->shared = true;
@@ -902,6 +945,12 @@ static int nvk_ioctl_getparam(struct drm_device *dev, void *data,
 	case NOUVEAU_GETPARAM_HAS_VMA_TILEMODE:
 		gp->value = 1;
 		break;
+	case NOUVEAU_GETPARAM_GEM_PLACE:
+		gp->value = NOUVEAU_GEM_PLACE_VERSION;
+		break;
+	case NOUVEAU_GETPARAM_PLACE_QUEUED:
+		gp->value = 0;
+		break;
 	default:
 		return -EINVAL;
 	}
@@ -961,6 +1010,7 @@ static int nvk_ioctl_gem_new(struct drm_device *dev, void *data,
 		return -ENOMEM;
 
 	bo->ndev = ndev;
+	mutex_init(&bo->move_lock);
 	bo->domain = req->info.domain;
 	bo->tile_mode = req->info.tile_mode;
 	bo->tile_flags = req->info.tile_flags;
@@ -1111,6 +1161,336 @@ static int nvk_ioctl_gem_cpu_prep(struct drm_device *dev, void *data,
 static int nvk_ioctl_gem_cpu_fini(struct drm_device *dev, void *data,
 				  struct drm_file *file)
 {
+	return 0;
+}
+
+static void nvk_free_gart_pages(struct device *dma_dev, struct page **pages,
+				dma_addr_t *dma_addrs, u32 page_count)
+{
+	u32 i;
+
+	if (dma_addrs) {
+		for (i = 0; i < page_count; i++) {
+			if (dma_addrs[i] &&
+			    !dma_mapping_error(dma_dev, dma_addrs[i]))
+				dma_unmap_page(dma_dev, dma_addrs[i],
+					       PAGE_SIZE, DMA_BIDIRECTIONAL);
+		}
+		kvfree(dma_addrs);
+	}
+	if (pages) {
+		for (i = 0; i < page_count; i++) {
+			if (pages[i])
+				__free_page(pages[i]);
+		}
+		kvfree(pages);
+	}
+}
+
+static void nvk_wait_file_idle(struct nv_rs_nvk_file *fpriv)
+{
+	struct dma_fence *fences[64];
+	u32 nf = 0, i;
+	int id;
+	struct nv_rs_nvk_chan *ch;
+
+	mutex_lock(&fpriv->lock);
+	if (fpriv->last_bind_fence && !dma_fence_is_signaled(fpriv->last_bind_fence))
+		fences[nf++] = dma_fence_get(fpriv->last_bind_fence);
+	idr_for_each_entry(&fpriv->chans, ch, id) {
+		if (nf < ARRAY_SIZE(fences) && ch->last_fence &&
+		    !dma_fence_is_signaled(ch->last_fence))
+			fences[nf++] = dma_fence_get(ch->last_fence);
+	}
+	mutex_unlock(&fpriv->lock);
+
+	for (i = 0; i < nf; i++) {
+		dma_fence_wait_timeout(
+			fences[i], false,
+			msecs_to_jiffies(max_t(u32, job_timeout_ms, 100U)));
+		dma_fence_put(fences[i]);
+	}
+}
+
+static int nvk_place_one_bo(struct drm_device *dev, struct nv_rs_nvk_file *fpriv,
+			    struct drm_file *file, u32 handle, u32 domain)
+{
+	struct nv_rs_nvk_dev *ndev = fpriv->ndev;
+	struct device *dma_dev = &ndev->pdev->dev;
+	struct drm_gem_object *obj;
+	struct nv_rs_nvk_gem *bo;
+	bool want_vram = !!(domain & NOUVEAU_GEM_DOMAIN_VRAM);
+	bool want_gart = !!(domain & NOUVEAU_GEM_DOMAIN_GART);
+	u64 size;
+	int ret = 0;
+
+	if (want_vram == want_gart)
+		return -EINVAL;
+
+	obj = drm_gem_object_lookup(file, handle);
+	if (!obj)
+		return -ENOENT;
+	bo = to_nvk_gem(obj);
+	size = obj->size;
+
+	if (bo->imported) {
+		drm_gem_object_put(obj);
+		return -EINVAL;
+	}
+
+	mutex_lock(&bo->move_lock);
+	if ((want_vram && bo->is_vram) || (want_gart && !bo->is_vram)) {
+		mutex_unlock(&bo->move_lock);
+		drm_gem_object_put(obj);
+		return 0;
+	}
+	mutex_unlock(&bo->move_lock);
+
+	/* Ensure GPU is idle before relocating backing storage & updating GMMU PTEs. */
+	nvk_wait_file_idle(fpriv);
+
+	if (want_vram) {
+		struct nv_rs_modeset_vram_alloc new_vram = { 0 };
+		u64 new_bar1_phys = 0, new_bar1_cookie = 0;
+		bool new_bar1_mapped = false;
+		u64 vram_align = PAGE_SIZE;
+		void __iomem *bar1_va;
+		struct page **old_pages = NULL;
+		dma_addr_t *old_dma = NULL;
+		u32 old_page_count = 0, p;
+		struct nv_rs_nvk_vma *vma;
+
+		if (size >= (2ULL << 20))
+			vram_align = 2ULL << 20;
+		else if (size >= (64ULL << 10))
+			vram_align = 64ULL << 10;
+
+		ret = nv_rs_modeset_vram_alloc(ndev->gpu_id, size, vram_align, 0,
+					       &new_vram);
+		if (ret) {
+			drm_gem_object_put(obj);
+			return (ret == -ENOSPC || ret == -ENOMEM) ? ret : -ENOMEM;
+		}
+		if (nv_rs_modeset_bar1_map(ndev->gpu_id, new_vram.vram_offset,
+					   new_vram.size, &new_bar1_phys,
+					   &new_bar1_cookie) == 0) {
+			new_bar1_mapped = true;
+		} else if (ndev->pdev && pci_resource_start(ndev->pdev, 1) &&
+			   new_vram.vram_offset + new_vram.size <=
+			   pci_resource_len(ndev->pdev, 1)) {
+			new_bar1_phys = pci_resource_start(ndev->pdev, 1) +
+					new_vram.vram_offset;
+			new_bar1_cookie = 0;
+			new_bar1_mapped = true;
+		}
+		if (!new_bar1_mapped) {
+			nv_rs_modeset_vram_free(ndev->gpu_id, new_vram.token);
+			drm_gem_object_put(obj);
+			return -ENOMEM;
+		}
+		bar1_va = ioremap_wc(new_bar1_phys, size);
+		if (!bar1_va) {
+			if (new_bar1_cookie)
+				nv_rs_modeset_bar1_unmap(ndev->gpu_id, new_bar1_cookie);
+			nv_rs_modeset_vram_free(ndev->gpu_id, new_vram.token);
+			drm_gem_object_put(obj);
+			return -ENOMEM;
+		}
+
+		mutex_lock(&fpriv->lock);
+		mutex_lock(&bo->move_lock);
+		if (bo->is_vram) {
+			mutex_unlock(&bo->move_lock);
+			mutex_unlock(&fpriv->lock);
+			iounmap(bar1_va);
+			if (new_bar1_cookie)
+				nv_rs_modeset_bar1_unmap(ndev->gpu_id, new_bar1_cookie);
+			nv_rs_modeset_vram_free(ndev->gpu_id, new_vram.token);
+			drm_gem_object_put(obj);
+			return 0;
+		}
+
+		unmap_mapping_range(dev->anon_inode->i_mapping,
+				    drm_vma_node_offset_addr(&obj->vma_node),
+				    size, 1);
+
+		for (p = 0; p < bo->page_count; p++) {
+			void *src = kmap_local_page(bo->pages[p]);
+			memcpy_toio(bar1_va + ((u64)p << PAGE_SHIFT), src, PAGE_SIZE);
+			kunmap_local(src);
+		}
+		iounmap(bar1_va);
+
+		old_pages = bo->pages;
+		old_dma = bo->dma_addrs;
+		old_page_count = bo->page_count;
+
+		bo->pages = NULL;
+		bo->dma_addrs = NULL;
+		bo->page_count = 0;
+		bo->vram = new_vram;
+		bo->bar1_phys = new_bar1_phys;
+		bo->bar1_cookie = new_bar1_cookie;
+		bo->bar1_mapped = true;
+		bo->is_vram = true;
+		bo->domain = (bo->domain & ~(NOUVEAU_GEM_DOMAIN_VRAM | NOUVEAU_GEM_DOMAIN_GART)) |
+			     NOUVEAU_GEM_DOMAIN_VRAM;
+		atomic64_add(new_vram.size, &ndev->vram_used);
+
+		if (fpriv->vm_init && fpriv->hw_vas_id) {
+			list_for_each_entry(vma, &fpriv->vmas, link) {
+				if (vma->obj == obj) {
+					int mrc = nv_rs_nvk_vas_map_vram(
+						ndev->gpu_id, fpriv->hw_vas_id,
+						vma->addr,
+						bo->vram.vram_offset + vma->bo_offset,
+						vma->range, (u8)vma->pte_kind);
+					if (mrc && !ret)
+						ret = mrc;
+				}
+			}
+		}
+		mutex_unlock(&bo->move_lock);
+		mutex_unlock(&fpriv->lock);
+
+		nvk_free_gart_pages(dma_dev, old_pages, old_dma, old_page_count);
+		drm_gem_object_put(obj);
+		return ret;
+	}
+
+	/* Migrate VRAM -> GART */
+	{
+		u32 new_page_count = (u32)(size >> PAGE_SHIFT), p;
+		struct page **new_pages;
+		dma_addr_t *new_dma;
+		void __iomem *bar1_va = NULL;
+		struct nv_rs_modeset_vram_alloc old_vram = { 0 };
+		u64 old_bar1_cookie = 0;
+		bool old_bar1_mapped = false;
+		struct nv_rs_nvk_vma *vma;
+
+		new_pages = kvcalloc(new_page_count, sizeof(*new_pages), GFP_KERNEL);
+		new_dma = kvcalloc(new_page_count, sizeof(*new_dma), GFP_KERNEL);
+		if (!new_pages || !new_dma) {
+			kvfree(new_pages);
+			kvfree(new_dma);
+			drm_gem_object_put(obj);
+			return -ENOMEM;
+		}
+		for (p = 0; p < new_page_count; p++) {
+			dma_addr_t dma;
+
+			new_pages[p] = alloc_page(GFP_KERNEL | __GFP_ZERO);
+			if (!new_pages[p]) {
+				nvk_free_gart_pages(dma_dev, new_pages, new_dma, new_page_count);
+				drm_gem_object_put(obj);
+				return -ENOMEM;
+			}
+			dma = dma_map_page(dma_dev, new_pages[p], 0, PAGE_SIZE,
+					   DMA_BIDIRECTIONAL);
+			if (dma_mapping_error(dma_dev, dma)) {
+				nvk_free_gart_pages(dma_dev, new_pages, new_dma, new_page_count);
+				drm_gem_object_put(obj);
+				return -EIO;
+			}
+			new_dma[p] = dma;
+		}
+
+		mutex_lock(&fpriv->lock);
+		mutex_lock(&bo->move_lock);
+		if (!bo->is_vram) {
+			mutex_unlock(&bo->move_lock);
+			mutex_unlock(&fpriv->lock);
+			nvk_free_gart_pages(dma_dev, new_pages, new_dma, new_page_count);
+			drm_gem_object_put(obj);
+			return 0;
+		}
+		if (!bo->bar1_mapped) {
+			mutex_unlock(&bo->move_lock);
+			mutex_unlock(&fpriv->lock);
+			nvk_free_gart_pages(dma_dev, new_pages, new_dma, new_page_count);
+			drm_gem_object_put(obj);
+			return -EIO;
+		}
+		bar1_va = ioremap_wc(bo->bar1_phys, size);
+		if (!bar1_va) {
+			mutex_unlock(&bo->move_lock);
+			mutex_unlock(&fpriv->lock);
+			nvk_free_gart_pages(dma_dev, new_pages, new_dma, new_page_count);
+			drm_gem_object_put(obj);
+			return -ENOMEM;
+		}
+
+		unmap_mapping_range(dev->anon_inode->i_mapping,
+				    drm_vma_node_offset_addr(&obj->vma_node),
+				    size, 1);
+
+		for (p = 0; p < new_page_count; p++) {
+			void *dst = kmap_local_page(new_pages[p]);
+			memcpy_fromio(dst, bar1_va + ((u64)p << PAGE_SHIFT), PAGE_SIZE);
+			kunmap_local(dst);
+		}
+		iounmap(bar1_va);
+
+		old_vram = bo->vram;
+		old_bar1_cookie = bo->bar1_cookie;
+		old_bar1_mapped = bo->bar1_mapped;
+
+		memset(&bo->vram, 0, sizeof(bo->vram));
+		bo->bar1_phys = 0;
+		bo->bar1_cookie = 0;
+		bo->bar1_mapped = false;
+		bo->is_vram = false;
+		bo->pages = new_pages;
+		bo->dma_addrs = new_dma;
+		bo->page_count = new_page_count;
+		bo->domain = (bo->domain & ~(NOUVEAU_GEM_DOMAIN_VRAM | NOUVEAU_GEM_DOMAIN_GART)) |
+			     NOUVEAU_GEM_DOMAIN_GART;
+
+		if (fpriv->vm_init && fpriv->hw_vas_id) {
+			list_for_each_entry(vma, &fpriv->vmas, link) {
+				if (vma->obj == obj) {
+					u64 start_pg = vma->bo_offset >> PAGE_SHIFT;
+					u64 pg_cnt = vma->range >> PAGE_SHIFT;
+					int mrc = nv_rs_nvk_vas_map_sys(
+						ndev->gpu_id, fpriv->hw_vas_id,
+						vma->addr,
+						(const u64 *)&bo->dma_addrs[start_pg],
+						pg_cnt, (u8)vma->pte_kind);
+					if (mrc && !ret)
+						ret = mrc;
+				}
+			}
+		}
+		mutex_unlock(&bo->move_lock);
+		mutex_unlock(&fpriv->lock);
+
+		if (old_bar1_mapped && old_bar1_cookie)
+			nv_rs_modeset_bar1_unmap(ndev->gpu_id, old_bar1_cookie);
+		if (old_vram.token) {
+			nv_rs_modeset_vram_free(ndev->gpu_id, old_vram.token);
+			atomic64_sub(old_vram.size, &ndev->vram_used);
+		}
+		drm_gem_object_put(obj);
+		return ret;
+	}
+}
+
+static int nvk_ioctl_gem_place(struct drm_device *dev, void *data,
+			       struct drm_file *file)
+{
+	struct nv_rs_nvk_file *fpriv = file->driver_priv;
+	struct drm_nouveau_gem_place *req = data;
+	u32 i;
+
+	if (req->flags != 0 || req->count > NOUVEAU_GEM_PLACE_MAX)
+		return -EINVAL;
+
+	for (i = 0; i < req->count; i++) {
+		req->entries[i].result = nvk_place_one_bo(
+			dev, fpriv, file, req->entries[i].handle,
+			req->entries[i].domain);
+	}
 	return 0;
 }
 
@@ -2430,6 +2810,7 @@ static const struct drm_ioctl_desc nvk_drm_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(NOUVEAU_GEM_CPU_PREP,   nvk_ioctl_gem_cpu_prep,   DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(NOUVEAU_GEM_CPU_FINI,   nvk_ioctl_gem_cpu_fini,   DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(NOUVEAU_GEM_INFO,       nvk_ioctl_gem_info,       DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(NOUVEAU_GEM_PLACE,      nvk_ioctl_gem_place,      DRM_RENDER_ALLOW),
 };
 
 static struct drm_driver nvk_drm_driver = {
