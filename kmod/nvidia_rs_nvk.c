@@ -134,6 +134,8 @@ extern int nv_rs_nvk_chan_poll(u32 gpu_id, u32 chan_id, u32 seq);
 extern u32 nv_rs_nvk_chan_seq_read(u32 gpu_id, u32 chan_id);
 extern u32 nv_rs_nvk_chan_gp_get(u32 gpu_id, u32 chan_id);
 extern int nv_rs_nvk_chan_recover(u32 gpu_id, u32 chan_id);
+/* Weak: an nvidia_rs without it still loads this module and reports 0. */
+extern int nv_rs_nvk_compute_preempts(u32 gpu_id) __weak;
 extern int nv_rs_nvk_irq_register(u32 gpu_id,
 				  void (*cb)(void *ctx, u32 engine_slots),
 				  void *ctx);
@@ -297,6 +299,7 @@ struct nvk_sched_job {
 #ifndef NOUVEAU_GETPARAM_GEM_PLACE
 #define NOUVEAU_GETPARAM_GEM_PLACE       0x50564701ULL
 #define NOUVEAU_GETPARAM_PLACE_QUEUED    0x50564705ULL
+#define NOUVEAU_GETPARAM_PREEMPTS_GROUPS 0x50564708ULL
 #define NOUVEAU_GEM_PLACE_VERSION        3ULL
 #define NOUVEAU_GEM_PLACE_MAX            32
 #define DRM_NOUVEAU_GEM_PLACE            0x5f
@@ -349,6 +352,12 @@ struct nv_rs_nvk_vma {
 	struct drm_gem_object *obj;
 	u32 pte_kind;
 };
+
+#define NVK_BRIDGE_NAME    "nvidia_rs_nvk"
+#ifndef NVK_BRIDGE_BUILD
+#define NVK_BRIDGE_BUILD   ""
+#endif
+#define NVK_BRIDGE_VERSION "0.5.1" NVK_BRIDGE_BUILD
 
 #define NVK_VMA_START(vma) ((vma)->addr)
 #define NVK_VMA_LAST(vma)  ((vma)->addr + (vma)->range - 1)
@@ -1005,6 +1014,10 @@ static int nvk_ioctl_getparam(struct drm_device *dev, void *data,
 		break;
 	case NOUVEAU_GETPARAM_PLACE_QUEUED:
 		gp->value = 0;
+		break;
+	case NOUVEAU_GETPARAM_PREEMPTS_GROUPS:
+		gp->value = nv_rs_nvk_compute_preempts ?
+			    nv_rs_nvk_compute_preempts(ndev->gpu_id) : 0;
 		break;
 	default:
 		return -EINVAL;
@@ -3116,6 +3129,7 @@ static const struct drm_ioctl_desc nvk_drm_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(NOUVEAU_GEM_PLACE,      nvk_ioctl_gem_place,      DRM_RENDER_ALLOW),
 };
 
+/* NVK opens only a "nouveau" 1.4 driver; desc identifies this bridge and build. */
 static struct drm_driver nvk_drm_driver = {
 	.driver_features           = DRIVER_GEM | DRIVER_RENDER |
 				     DRIVER_SYNCOBJ | DRIVER_SYNCOBJ_TIMELINE,
@@ -3126,7 +3140,7 @@ static struct drm_driver nvk_drm_driver = {
 	.ioctls                    = nvk_drm_ioctls,
 	.num_ioctls                = ARRAY_SIZE(nvk_drm_ioctls),
 	.name                      = "nouveau",
-	.desc                      = "nvdriver decoupled NVK (nouveau-compat) bridge",
+	.desc                      = NVK_BRIDGE_NAME " " NVK_BRIDGE_VERSION,
 	.major                     = 1,
 	.minor                     = 4,
 	.patchlevel                = 3,
@@ -3434,4 +3448,4 @@ module_exit(nvk_bridge_exit);
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_AUTHOR("arete / nvdriver lab");
 MODULE_DESCRIPTION("Decoupled NVK (Nouveau 1.4.3 VM_BIND/EXEC/PRIME) companion DRM bridge for nvidia_rs");
-MODULE_VERSION("0.5.0");
+MODULE_VERSION(NVK_BRIDGE_VERSION);

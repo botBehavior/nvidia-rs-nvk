@@ -4,6 +4,10 @@
 # nvidia_rs.ko's exported kernel symbols.
 obj-m += nvidia_rs_nvk.o
 
+# The commit this was built from, empty outside a git checkout.
+NVK_BUILD := $(shell git -C $(src) describe --always --dirty --abbrev=8 --exclude='*' 2>/dev/null)
+ccflags-y += -DNVK_BRIDGE_BUILD='"$(if $(NVK_BUILD),+g$(NVK_BUILD))"'
+
 ifdef NV_RS_SRC
 ccflags-y += -I$(NV_RS_SRC)/kernel-open/nvidia-modeset -I$(NV_RS_SRC)/kernel-open/common
 endif

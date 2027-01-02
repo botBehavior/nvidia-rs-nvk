@@ -23,6 +23,7 @@ tests/nvk_prime_probe
 tests/nvk_v050_torture
 tests/nvk_bind_overlap_test
 tests/nvk_bind_cost_bench
+tests/nvk_compute_preempt_test
 tests/nvk_p2p_shader_test
 tests/nvk_p2p_bw_bench
 tests/shaders/*.spv
