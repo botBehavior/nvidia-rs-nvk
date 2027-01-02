@@ -99,10 +99,10 @@ int main(int argc, char **argv) {
     };
     vm_bind_sync(fd, &op3, 1);
 
-    /* 4. Partial unmap straddling BO_B right edge + BO_A right half, restoring sparse */
+    /* 4. Partial unmap straddling BO_B right edge + BO_A right half; the region stays sparse */
     struct drm_nouveau_vm_bind_op op4 = {
         .op = DRM_NOUVEAU_VM_BIND_OP_UNMAP,
-        .flags = DRM_NOUVEAU_VM_BIND_SPARSE,
+        .flags = 0,
         .addr = base + 192 * 1024,
         .range = 128 * 1024,
     };
@@ -124,6 +124,19 @@ int main(int argc, char **argv) {
         },
     };
     vm_bind_sync(fd, ops5, 2);
+
+    /* SPARSE on an unmap removes the region, and only the whole of it. */
+    struct drm_nouveau_vm_bind_op part = {
+        .op = DRM_NOUVEAU_VM_BIND_OP_UNMAP,
+        .flags = DRM_NOUVEAU_VM_BIND_SPARSE,
+        .addr = base,
+        .range = 512 * 1024,
+    };
+    struct drm_nouveau_vm_bind bad = { .op_count = 1, .op_ptr = (uint64_t)(uintptr_t)&part };
+    if (drm_ioctl(fd, DRM_IOCTL_NOUVEAU_VM_BIND, &bad) == 0 || errno != ENOENT) {
+        fprintf(stderr, "FAIL: partial sparse-region unmap was not refused with ENOENT\n");
+        return 1;
+    }
 
     /* 6. Async batched remap + timeline syncobj wait + full teardown */
     struct drm_syncobj_create sc = {0};
@@ -170,6 +183,12 @@ int main(int argc, char **argv) {
         .flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
     };
     if (drm_ioctl(fd, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &tw) < 0) DIE("TIMELINE_WAIT");
+
+    struct drm_nouveau_vm_bind_op whole = part;
+    whole.range = 1024 * 1024;
+    vm_bind_sync(fd, &whole, 1);
+    vm_bind_sync(fd, &op1, 1); /* the range is free for a new region */
+    vm_bind_sync(fd, &whole, 1);
 
     struct drm_syncobj_destroy sd = { .handle = sc.handle };
     drm_ioctl(fd, DRM_IOCTL_SYNCOBJ_DESTROY, &sd);

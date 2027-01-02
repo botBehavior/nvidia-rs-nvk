@@ -117,6 +117,8 @@ extern int nv_rs_nvk_vas_map_sys(u32 gpu_id, u32 vas_id, u64 va,
 				 const u64 *dma_addrs, u64 page_count,
 				 u8 pte_kind);
 extern int nv_rs_nvk_vas_map_sparse(u32 gpu_id, u32 vas_id, u64 va, u64 size);
+extern int nv_rs_nvk_vas_unmap_sparse(u32 gpu_id, u32 vas_id, u64 va,
+				      u64 size) __weak;
 extern int nv_rs_nvk_vas_unmap(u32 gpu_id, u32 vas_id, u64 va, u64 size,
 			       u8 restore_sparse);
 extern int nv_rs_nvk_chan_create(u32 gpu_id, u32 vas_id, u32 engine_mask,
@@ -346,7 +348,6 @@ struct nv_rs_nvk_vma {
 	u64 bo_offset;
 	struct drm_gem_object *obj;
 	u32 pte_kind;
-	bool sparse;
 };
 
 #define NVK_VMA_START(vma) ((vma)->addr)
@@ -354,6 +355,18 @@ struct nv_rs_nvk_vma {
 INTERVAL_TREE_DEFINE(struct nv_rs_nvk_vma, rb, u64, subtree_last,
 		     NVK_VMA_START, NVK_VMA_LAST, static __maybe_unused,
 		     nvk_vma_it)
+
+/* A VA range created by MAP | SPARSE: unmapped pages inside it read as zero. */
+struct nvk_sparse_region {
+	struct rb_node rb;
+	u64 subtree_last;
+	u64 addr;
+	u64 range;
+};
+
+INTERVAL_TREE_DEFINE(struct nvk_sparse_region, rb, u64, subtree_last,
+		     NVK_VMA_START, NVK_VMA_LAST, static __maybe_unused,
+		     nvk_sparse_it)
 
 struct nv_rs_nvk_chan {
 	int id;
@@ -373,6 +386,7 @@ struct nv_rs_nvk_file {
 	u64 kernel_managed_size;
 	struct list_head vmas;
 	struct rb_root_cached vma_tree; /* the same VMAs by address */
+	struct rb_root_cached sparse_regions;
 	struct list_head shared_vmas;   /* those whose BO has a dma-buf */
 	int shared_gen;                 /* ndev->shared_gen shared_vmas was built at */
 	struct idr chans;
@@ -772,6 +786,7 @@ static int nvk_drm_open(struct drm_device *dev, struct drm_file *file)
 	INIT_LIST_HEAD(&fpriv->vmas);
 	INIT_LIST_HEAD(&fpriv->shared_vmas);
 	fpriv->vma_tree = RB_ROOT_CACHED;
+	fpriv->sparse_regions = RB_ROOT_CACHED;
 	fpriv->shared_gen = atomic_read(&ndev->shared_gen);
 	INIT_LIST_HEAD(&fpriv->pending_binds);
 	idr_init(&fpriv->chans);
@@ -796,6 +811,7 @@ static int nvk_drm_open(struct drm_device *dev, struct drm_file *file)
 static void nvk_cancel_chan_fences(struct nv_rs_nvk_dev *ndev, u32 hw_chan_id,
 				   int err);
 static void nvk_pending_binds_prune(struct nv_rs_nvk_file *fpriv, bool all);
+static void nvk_sparse_regions_free(struct nv_rs_nvk_file *fpriv);
 
 static inline bool nvk_chan_is_poisoned(struct nv_rs_nvk_dev *ndev,
 					u32 hw_chan_id)
@@ -914,6 +930,7 @@ static void nvk_drm_postclose(struct drm_device *dev, struct drm_file *file)
 			drm_gem_object_put(vma->obj);
 		kfree(vma);
 	}
+	nvk_sparse_regions_free(fpriv);
 
 	mutex_unlock(&fpriv->lock);
 	mutex_destroy(&fpriv->lock);
@@ -1718,7 +1735,6 @@ static int nvk_vma_punch_hole(struct nv_rs_nvk_file *fpriv, u64 addr, u64 range)
 			if (right->obj)
 				drm_gem_object_get(right->obj);
 			right->pte_kind = vma->pte_kind;
-			right->sparse = vma->sparse;
 			nvk_vma_resize(fpriv, vma, v_start, addr - v_start);
 			nvk_vma_insert(fpriv, right);
 		} else if (addr <= v_start) {
@@ -1804,6 +1820,84 @@ nvk_pending_bind_conflict(struct nv_rs_nvk_file *fpriv,
 	return NULL;
 }
 
+static void nvk_sparse_regions_free(struct nv_rs_nvk_file *fpriv)
+{
+	struct nvk_sparse_region *reg;
+
+	while ((reg = nvk_sparse_it_iter_first(&fpriv->sparse_regions, 0, U64_MAX))) {
+		nvk_sparse_it_remove(reg, &fpriv->sparse_regions);
+		kfree(reg);
+	}
+}
+
+static int nvk_sparse_region_create(struct nv_rs_nvk_file *fpriv, u64 addr,
+				    u64 range)
+{
+	struct nvk_sparse_region *reg;
+	int ret;
+
+	if (nvk_sparse_it_iter_first(&fpriv->sparse_regions, addr, addr + range - 1) ||
+	    nvk_vma_it_iter_first(&fpriv->vma_tree, addr, addr + range - 1))
+		return -EEXIST;
+	reg = kzalloc(sizeof(*reg), GFP_KERNEL);
+	if (!reg)
+		return -ENOMEM;
+	ret = nv_rs_nvk_vas_map_sparse(fpriv->ndev->gpu_id, fpriv->hw_vas_id,
+				       addr, range);
+	if (ret) {
+		kfree(reg);
+		return ret;
+	}
+	reg->addr = addr;
+	reg->range = range;
+	nvk_sparse_it_insert(reg, &fpriv->sparse_regions);
+	return 0;
+}
+
+static int nvk_sparse_region_destroy(struct nv_rs_nvk_file *fpriv, u64 addr,
+				     u64 range)
+{
+	struct nvk_sparse_region *reg;
+	int ret;
+
+	reg = nvk_sparse_it_iter_first(&fpriv->sparse_regions, addr, addr + range - 1);
+	if (!reg || reg->addr != addr || reg->range != range)
+		return -ENOENT;
+	ret = nv_rs_nvk_vas_unmap_sparse ?
+		nv_rs_nvk_vas_unmap_sparse(fpriv->ndev->gpu_id,
+					   fpriv->hw_vas_id, addr, range) :
+		nv_rs_nvk_vas_unmap(fpriv->ndev->gpu_id, fpriv->hw_vas_id,
+				    addr, range, 0);
+	if (ret)
+		return ret;
+	nvk_sparse_it_remove(reg, &fpriv->sparse_regions);
+	kfree(reg);
+	return 0;
+}
+
+/* Clears PTEs, restoring sparse entries where the range lies in a sparse region. */
+static int nvk_hw_unmap(struct nv_rs_nvk_file *fpriv, u64 addr, u64 range)
+{
+	u64 end = addr + range;
+
+	while (addr < end) {
+		struct nvk_sparse_region *reg =
+			nvk_sparse_it_iter_first(&fpriv->sparse_regions, addr, end - 1);
+		bool sparse = reg && reg->addr <= addr;
+		u64 stop = end;
+		int ret;
+
+		if (reg)
+			stop = min(end, sparse ? reg->addr + reg->range : reg->addr);
+		ret = nv_rs_nvk_vas_unmap(fpriv->ndev->gpu_id, fpriv->hw_vas_id,
+					  addr, stop - addr, sparse);
+		if (ret)
+			return ret;
+		addr = stop;
+	}
+	return 0;
+}
+
 static int nvk_exec_vm_bind_ops(struct nv_rs_nvk_file *fpriv,
 				const struct drm_nouveau_vm_bind_op *ops,
 				struct drm_gem_object **objs, u32 op_count)
@@ -1823,17 +1917,21 @@ static int nvk_exec_vm_bind_ops(struct nv_rs_nvk_file *fpriv,
 		bool is_sparse = !!(op->flags & DRM_NOUVEAU_VM_BIND_SPARSE);
 		u8 pte_kind = (u8)(op->flags & 0xff);
 
+		if (!op->range || op->addr + op->range < op->addr) {
+			ret = -EINVAL;
+			break;
+		}
+
 		if (op->op == DRM_NOUVEAU_VM_BIND_OP_MAP) {
 			struct nv_rs_nvk_vma *vma;
 			struct drm_gem_object *obj = objs ? objs[i] : NULL;
 
 			if (is_sparse && op->handle == 0) {
-				ret = nv_rs_nvk_vas_map_sparse(ndev->gpu_id,
-							       fpriv->hw_vas_id,
-							       op->addr,
+				ret = nvk_sparse_region_create(fpriv, op->addr,
 							       op->range);
 				if (ret)
 					break;
+				continue;
 			} else {
 				struct nv_rs_nvk_gem *bo;
 				u64 start_pg, pg_cnt;
@@ -1886,12 +1984,11 @@ static int nvk_exec_vm_bind_ops(struct nv_rs_nvk_file *fpriv,
 			if (objs)
 				objs[i] = NULL;
 			vma->pte_kind = pte_kind;
-			vma->sparse = is_sparse;
 			nvk_vma_insert(fpriv, vma);
 		} else if (op->op == DRM_NOUVEAU_VM_BIND_OP_UNMAP) {
-			ret = nv_rs_nvk_vas_unmap(ndev->gpu_id, fpriv->hw_vas_id,
-						  op->addr, op->range,
-						  is_sparse ? 1 : 0);
+			ret = is_sparse ?
+				nvk_sparse_region_destroy(fpriv, op->addr, op->range) :
+				nvk_hw_unmap(fpriv, op->addr, op->range);
 			if (ret)
 				break;
 			ret = nvk_vma_punch_hole(fpriv, op->addr, op->range);

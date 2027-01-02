@@ -17,6 +17,7 @@
 tests/nvk_vulkan_smoke
 tests/nvk_async_sched_test
 tests/nvk_sparse_vmbind_test
+tests/nvk_sparse_unbind_test
 tests/nvk_irq_lat_bench
 tests/nvk_prime_probe
 tests/nvk_v050_torture
