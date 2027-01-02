@@ -1,6 +1,6 @@
-# `nvidia-rs-nvk` (`v0.5.0`)
+# `nvidia-rs-nvk` (`v0.5.1`)
 
-Decoupled out-of-tree Linux DRM companion module (`nvidia_rs_nvk.ko`) that exposes the Nouveau `1.4.3` (`VM_BIND` / `EXEC` / `NVIF` / `PRIME`) UAPI on top of [`nvdriver`](https://github.com/nvdriver/nvdriver) (`nvidia_rs.ko`), letting **unmodified distro Mesa NVK + NAK + Zink** run on NVIDIA Turing / Ampere (`GA104`) / Ada / Blackwell (`GB203`) silicon with **zero `nouveau.ko` and zero proprietary NVIDIA userspace libraries**.
+Decoupled out-of-tree Linux DRM companion module (`nvidia_rs_nvk.ko`) that exposes the Nouveau `1.4.3` (`VM_BIND` / `EXEC` / `NVIF` / `PRIME`) UAPI on top of [`nvdriver`](https://github.com/nvdriver/nvdriver) (`nvidia_rs.ko`), letting **unmodified Mesa NVK + NAK + Zink** run on NVIDIA Turing / Ampere (`GA104`) / Ada / Blackwell (`GB203` / `GB206`) silicon with **zero `nouveau.ko` and zero proprietary NVIDIA userspace libraries**.
 
 See [`ROADMAP.md`](ROADMAP.md) for the path to a unified zero-proprietary Atomic KMS + high-end gaming + `rust-gpu` inference stack.
 
@@ -12,17 +12,19 @@ Upstream `nvdriver` keeps `nvidia_rs.ko` focused on clean-room Rust RM/UVM/modes
 Unmodified Mesa 26.3.2 (NVK Vulkan 1.4 + NAK + Zink OpenGL 4.6)
                           │  DRM "nouveau" 1.4.3 UAPI
                           ▼
-        kmod/nvidia_rs_nvk.ko (2,486 LOC, out-of-tree C)
+        kmod/nvidia_rs_nvk.ko (out-of-tree C)
           • Linux drm_gpu_scheduler (exec_sched + bind_sched)
-          • Hardirq dma_fence signaling + binary/timeline drm_syncobj
-          • Sparse / partial-unmap VM_BIND interval splitting
-          • Physical GDDR7 VRAM (16 GiB ReBAR1 1:1) + GART sysmem
+          • Overlap-only sync VM_BIND drain & O(log N) VMA interval tree
+          • Sparse VA region tracking (restore sparse PTEs + full PDE teardown)
+          • Hardirq dma_fence signaling, dma_resv, GPU hang TDR & poisoning
+          • Physical GDDR7/GDDR6 VRAM (ReBAR1 1:1) + GART sysmem + GEM_PLACE
           • Bidirectional PRIME dma-buf (BAR1 P2P + .vmap/.vunmap)
-                          │  15 EXPORT_SYMBOLs (38 upstream lines + nvk_ffi.rs)
+                          │  21 EXPORT_SYMBOLs (minimal upstream patch + nvk_ffi.rs)
                           ▼
         nvdriver / nvidia_rs.ko (clean-room #![no_std] Rust)
-          • Blackwell MMU v3 (5-level PTEs, BlockLinear kind 0x06, sparse)
-          • 0xa06c TSG + 0xca6f GPFIFO + 0xce97/0xcec0/0xcab5/0x902d/0xcd40
+          • Turing/Ampere/Ada/Blackwell MMU (v2 & v3, BlockLinear, sparse)
+          • 0xa06c TSG + CTA compute preemption + GPFIFO/doorbell submission
+          • Coherent completion semaphore headroom tracking (Blackwell-safe)
           • Host WFI + SYS_MEMBAR + SEM_EXECUTE + NON_STALL_INTERRUPT (0x20)
           • ga10x_events MSI/MSI-X hardirq dispatch + live 0x2080_1206 ZCULL
 ```
@@ -42,29 +44,33 @@ All runs executed on physical `GB203` (`10de:2c05`, Linux `7.3.8-1-cachyos`, `LL
 | Zero-proprietary Wayland + OpenGL 4.6 desktop (`0c:00.0`) | **PASS** — `Hyprland` (`vkms`), `Xwayland` `glxinfo` **OpenGL 4.6 Core/Compat** (`Zink` on `NVK`, `16384 MB`), `vkcube`, `mpv` Vulkan & GL (`843` IRQ + `1` fast, `0` watchdog) | — |
 | 5-cycle concurrent multi-client endurance (`0d:00.0`) | **5/5 PASS** (`7.99 s`, `10/10` concurrent `0x49850bc5`, `925/925` IRQ/fast, `0` leaks, `clean_unload: true`) | — |
 
-Full per-run logs and tables: [`docs/VERIFICATION_GA104_v0.5.0.md`](docs/VERIFICATION_GA104_v0.5.0.md), [`docs/BENCHMARKS_GB203_v0.4.0.md`](docs/BENCHMARKS_GB203_v0.4.0.md), [`docs/BENCHMARKS_GB203_v0.3.0.md`](docs/BENCHMARKS_GB203_v0.3.0.md), and [`docs/DESIGN.md`](docs/DESIGN.md).
+Full per-run logs and tables: [`docs/VERIFICATION_GB20X_v0.5.1.md`](docs/VERIFICATION_GB20X_v0.5.1.md), [`docs/VERIFICATION_GA104_v0.5.0.md`](docs/VERIFICATION_GA104_v0.5.0.md), [`docs/BENCHMARKS_GB203_v0.4.0.md`](docs/BENCHMARKS_GB203_v0.4.0.md), [`docs/BENCHMARKS_GB203_v0.3.0.md`](docs/BENCHMARKS_GB203_v0.3.0.md), and [`docs/DESIGN.md`](docs/DESIGN.md).
 
 ## Repository Layout
 
 - [`kmod/`](kmod/) — Standalone out-of-tree `nvidia_rs_nvk.ko` (`nvidia_rs_nvk.c`, `Kbuild`, `Makefile`).
-- [`seam/nvdriver-master/`](seam/nvdriver-master/) — `v0.5.0` 19-symbol `nvk_ffi.rs` + minimal upstream patch (`0001-nvk-ffi-seam.patch`) + `apply.sh` verified against `nvdriver` `master` (`5a4be19d`).
+- [`seam/nvdriver-master/`](seam/nvdriver-master/) — `v0.5.1` 21-symbol `nvk_ffi.rs` + minimal upstream patch (`0001-nvk-ffi-seam.patch`) + `apply.sh` verified against `nvdriver` `master` (`14b63215`).
 - [`seam/nvdriver-v0.5.0/`](seam/nvdriver-v0.5.0/) — Archived `v0.4.0` 15-symbol seam for `nvdriver` `v0.5.0` (`be3dcf1c`).
-- [`tests/`](tests/) — Hardware validation, hang-recovery torture & benchmark probes (`nvk_vulkan_smoke`, `nvk_v050_torture`, `nvk_async_sched_test`, `nvk_sparse_vmbind_test`, `nvk_irq_lat_bench`, `nvk_prime_probe`, `nvk_p2p_shader_test`, `nvk_p2p_bw_bench`, and GLSL compute shaders).
-- [`docs/`](docs/) — Wire protocol design notes and `GA104` / `GB203` hardware verification reports.
+- [`tests/`](tests/) — Hardware validation, hang-recovery torture & benchmark probes (`nvk_vulkan_smoke`, `nvk_v050_torture`, `nvk_async_sched_test`, `nvk_sparse_vmbind_test`, `nvk_sparse_unbind_test`, `nvk_bind_overlap_test`, `nvk_bind_cost_bench`, `nvk_compute_preempt_test`, `nvk_irq_lat_bench`, `nvk_prime_probe`, `nvk_p2p_shader_test`, `nvk_p2p_bw_bench`, and GLSL compute shaders).
+- [`docs/`](docs/) — Wire protocol design notes and `GA104` / `GB203` / `GB206` hardware verification reports.
 - [`ROADMAP.md`](ROADMAP.md) — Milestone plan toward unified Atomic KMS, AAA gaming stability, and `rust-gpu` inference.
 
 ## Build & Load Quickstart
 
 > **Safety note:** Always validate experimental kernel modules inside a disposable VFIO VM before touching bare-metal hosts.
 
-### 1. Apply the 15-symbol seam to `nvdriver` `v0.5.0` (`be3dcf1c`) and build `nvidia_rs.ko`
+### 1. Apply the 21-symbol seam to `nvdriver` `master` (`14b63215`) and build `nvidia_rs.ko`
 
 ```bash
-./seam/nvdriver-v0.5.0/apply.sh --check /path/to/nvdriver
-./seam/nvdriver-v0.5.0/apply.sh /path/to/nvdriver
+./seam/nvdriver-master/apply.sh --check /path/to/nvdriver
+./seam/nvdriver-master/apply.sh /path/to/nvdriver
 
 make -C /path/to/nvdriver/src/nvidia LLVM=1 -j$(nproc)
-make -C /lib/modules/$(uname -r)/build M=/path/to/nvdriver/kernel-open LLVM=1 NV_KERNEL_MODULES="nvidia" -j$(nproc)
+# Note: upstream nvdriver #5225 gates EXPORT_SYMBOL_GPL helpers (dma-buf, sysfs,
+# built-in UVM mm_struct pinning) behind NV_RS_GPL_* macros. Pass them in KCFLAGS
+# when you want PRIME dma-buf / built-in UVM alongside nvidia_rs_nvk.ko:
+make -C /lib/modules/$(uname -r)/build M=/path/to/nvdriver/kernel-open LLVM=1 NV_KERNEL_MODULES="nvidia" \
+    KCFLAGS="-DNV_RS_GPL_MM_REF=1 -DNV_RS_GPL_DMABUF=1 -DNV_RS_GPL_SYSFS=1 -DNV_RS_GPL_CLASS_DEVICE=1" -j$(nproc)
 python3 /path/to/nvdriver/tools/check_kernel_module.py \
     /path/to/nvdriver/kernel-open/nvidia/nv-rust.o_binary \
     /path/to/nvdriver/kernel-open/nvidia_rs.ko
@@ -111,6 +117,7 @@ export __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json
 | `compat_nouveau_name` | `1` | Report DRM driver name `"nouveau"` `1.4.3` for unmodified Mesa NVK discovery (`0` reports `"nvidia-rs-nvk"`). |
 | `irq_driven_fences` | `1` | Signal async `drm_sched` fences directly from GPU non-stall MSI/MSI-X hardirqs (`0` forces `poll_wq` A/B mode). |
 | `job_timeout_ms` | `5000` | GPU hang-recovery (`drm_sched` TDR) timeout in milliseconds. |
+| `only_bdf` | `""` | Comma-separated PCI BDF allowlist (e.g. `0d:00.0` or `0000:0d:00.0`) to bind only selected GPUs in multi-GPU hosts. |
 | `trace_ioctls` | `0` | Log NVK bridge ioctl traffic to `dmesg`. |
 
 ## License

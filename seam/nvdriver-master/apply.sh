@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# Apply (or dry-run check) the 15-symbol nvk_ffi seam onto an nvdriver checkout.
+# Apply (or dry-run check) the 21-symbol nvk_ffi seam onto an nvdriver checkout.
 set -euo pipefail
 
 SEAM_DIR="$(cd "$(dirname "$0")" && pwd)"

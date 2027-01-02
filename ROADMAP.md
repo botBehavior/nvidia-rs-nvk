@@ -12,18 +12,16 @@
 
 ## Milestones
 
-### `v0.5.0` — Crash-Proof Core, Multi-Gen Bring-Up & Real Hang Recovery *(Active)*
-- Rebase seam from `nvdriver v0.5.0` onto rolling `nvdriver/master` (`5a4be19d`, 19 `EXPORT_SYMBOL`s).
-- Dynamic/large pools (`128` VAS, `256` channels, `65536` `VM_BIND` ops, `1024` syncobjs).
-- Provably overflow-free GPFIFO credit accounting (`credits = max(push_count + 1, 4)` vs `credit_limit = 2048` + hardware `USERD.GP_GET` backpressure + 128 KiB ring / 736 PB slots).
-- Real GPU hang recovery (`STOP_CHANNEL` + `FIFO_DISABLE_CHANNELS` preempt/rewind + per-channel poisoning → `-ECANCELED` / `VK_ERROR_DEVICE_LOST` + healthy sibling-channel isolation + clean `SIGKILL` teardown).
-- Full `dma_resv` implicit sync (`DMA_BUF_IOCTL_EXPORT_SYNC_FILE`, imported buffer implicit waits, `NOUVEAU_GEM_CPU_PREP`).
-- Real hardware `PTIMER` (`0x9410`/`0x9400`), live `GRAPH_UNITS` (`0x2080_1228`), real usable VRAM reporting, 2 MiB / 64 KiB VRAM alignment (activating `Ga10xMem` huge/big PTEs), and multi-gen `SCLASS` (`TU1xx`/`GA10x`/`AD10x`/`Hopper`/`GB20x`).
-- **Gate:** Live `GA104` (`z17`) + `GB203` (`ascesis`) pass `nvk_vulkan_smoke` (`0x49850bc5`), `nvk_v050_torture` (scale, GPFIFO burst, `dma_resv`, live hang recovery, `SIGKILL` teardown), and clean `rmmod`.
+### `v0.5.0` / `v0.5.1` — Crash-Proof Core, Multi-Gen Bring-Up, Hang Recovery & `O(log N)` `VM_BIND` *(Complete)*
+- Rebased seam onto rolling `nvdriver/master` (`14b63215`, 21 `EXPORT_SYMBOL`s), including Blackwell coherent-semaphore GPFIFO headroom tracking, `nv_rs_nvk_vas_unmap_sparse`, and CTA compute preemption (`nv_rs_nvk_compute_preempts`).
+- Dynamic/large pools (`128` VAS, `256` channels, `65536` `VM_BIND` ops, `1024` syncobjs), `only_bdf` multi-GPU filter, `GEM_PLACE` (`0x5f`), and sub-BO mmap offsets.
+- Overlap-only sync `VM_BIND` drain, `O(log N)` VMA interval tree + `shared_vmas` list, and sparse VA region interval tree (fixing `Xid 31 FAULT_PTE` after `vkQueueBindSparse` unbinds + full sparse PDE teardown).
+- Real GPU hang recovery (`STOP_CHANNEL` + `FIFO_DISABLE_CHANNELS` preempt/rewind + per-channel poisoning → `-ECANCELED` + sibling-channel isolation + clean `SIGKILL` teardown).
+- Full `dma_resv` implicit sync, real `PTIMER`, live `GRAPH_UNITS`, 2 MiB / 64 KiB alignment, and multi-gen `SCLASS` (`TU1xx`/`GA10x`/`AD10x`/`Hopper`/`GB20x`).
+- **Gate:** Verified on physical `GA104`, `GB206`, and `GB203` (`9/9` suite PASS, `nvk_v050_torture` `6/6` PASS, `0` Xids, clean `rmmod`).
 
-### `v0.6.0` — Zero-Stutter AAA Frame-Pacing & Memory Architecture
+### `v0.6.0` — Zero-Stutter AAA Frame-Pacing & Memory Architecture *(Active)*
 - Per-channel lock-free `EXEC` submission (off global `RmapiNodeLockGuard`, eliminating `VM_BIND`-blocks-`EXEC` spikes).
-- Migrate VMA interval tracking from linked list to Linux maple-tree `drm_gpuvm` (`O(log N)`).
 - Batched `VM_BIND` (1 `fb_flush()` + 1 `tlb_invalidate()` per ioctl instead of per op).
 - Separate `drm_gpu_scheduler` instances per engine class (GR / Async CE / Compute) + compositor `DRM_SCHED_PRIORITY_HIGH` + tunable compute TDR timeout (for long-running `rust-gpu` kernels).
 - True VRAM budget + VRAM ↔ GART eviction/migration under memory pressure.

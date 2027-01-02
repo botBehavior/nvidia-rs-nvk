@@ -1,14 +1,15 @@
-//! Kernel C-ABI FFI helpers for the decoupled `nvidia_rs_nvk.ko` companion module (`v0.5.0`).
+//! Kernel C-ABI FFI helpers for the decoupled `nvidia_rs_nvk.ko` companion module (`v0.5.1`).
 //!
-//! Exposes a minimal 19-function surface backed directly by `nvidia_rs.ko`'s
+//! Exposes a minimal 21-function surface backed directly by `nvidia_rs.ko`'s
 //! live Turing/Ampere/Ada/Hopper/Blackwell MMU (`Ga10xMem`), GSP-RM object
 //! manager (`ga10x_objects`), `ga10x_events` hardirq dispatch, hardware PTIMER,
 //! and `VF_DOORBELL` submission path:
 //!   - `nv_rs_nvk_vas_create` / `nv_rs_nvk_vas_destroy`
-//!   - `nv_rs_nvk_vas_map_vram` / `nv_rs_nvk_vas_map_sys` / `nv_rs_nvk_vas_map_sparse` / `nv_rs_nvk_vas_unmap`
+//!   - `nv_rs_nvk_vas_map_vram` / `nv_rs_nvk_vas_map_sys` / `nv_rs_nvk_vas_map_sparse` / `nv_rs_nvk_vas_unmap_sparse` / `nv_rs_nvk_vas_unmap`
 //!   - `nv_rs_nvk_chan_create` / `nv_rs_nvk_chan_destroy` / `nv_rs_nvk_chan_alloc_obj`
 //!   - `nv_rs_nvk_chan_exec` / `nv_rs_nvk_chan_wait` / `nv_rs_nvk_chan_poll`
 //!   - `nv_rs_nvk_chan_seq_read` / `nv_rs_nvk_chan_gp_get` / `nv_rs_nvk_chan_recover`
+//!   - `nv_rs_nvk_compute_preempts`
 //!   - `nv_rs_nvk_irq_register` / `nv_rs_nvk_get_zcull_info` / `nv_rs_nvk_get_gpu_info` / `nv_rs_nvk_read_ptimer`
 
 use crate::ga10x::Ga10xGpu;
@@ -24,6 +25,7 @@ use nv_rs_core::gpu::ga10x_gsp as fw;
 use nv_rs_core::gpu::gv100_ce_scrub as ce;
 use nv_rs_core::gpu::kchan;
 use nv_rs_core::gpu::uvm_push::host;
+use nv_rs_core::gpu_nice::{ComputePreemptMode, CMD_GR_SET_CTXSW_PREEMPTION_MODE};
 
 const EINVAL: i32 = 22;
 const ENODEV: i32 = 19;
@@ -196,9 +198,14 @@ struct NvkChanSlot {
     ring_va: u64,
     ring: DmaBuf,
     gp_put: u32,
+    gp_tail: u32,
+    mark_seq: u32,
+    mark_gp_put: u32,
     pb_slot: u32,
     seq: u32,
     scheduled: bool,
+    /// GSP-RM accepted compute preemption between thread groups (CTA) for this TSG.
+    preempts: bool,
     objs: [(u32, u32); MAX_OBJ_PER_CHAN], // (oclass, handle)
 }
 
@@ -219,9 +226,13 @@ impl NvkChanSlot {
             ring_va: 0,
             ring: unsafe { core::mem::MaybeUninit::zeroed().assume_init() },
             gp_put: 0,
+            gp_tail: 0,
+            mark_seq: 0,
+            mark_gp_put: 0,
             pb_slot: 0,
             seq: 0,
             scheduled: false,
+            preempts: false,
             objs: [(0, 0); MAX_OBJ_PER_CHAN],
         }
     }
@@ -317,9 +328,13 @@ fn reset_chan_fields(c: &mut NvkChanSlot) {
     c.ring_va = 0;
     c.ring.live = false;
     c.gp_put = 0;
+    c.gp_tail = 0;
+    c.mark_seq = 0;
+    c.mark_gp_put = 0;
     c.pb_slot = 0;
     c.seq = 0;
     c.scheduled = false;
+    c.preempts = false;
     let mut i = 0;
     while i < MAX_OBJ_PER_CHAN {
         unsafe { core::ptr::write_volatile(&mut c.objs[i], (0, 0)) };
@@ -640,6 +655,7 @@ pub unsafe extern "C" fn nv_rs_nvk_vas_map_vram(
     if let Err(e) = g.mem.tlb_invalidate(root) {
         return -e;
     }
+    g.settle_unmaps(root, true);
     0
 }
 
@@ -705,6 +721,39 @@ pub unsafe extern "C" fn nv_rs_nvk_vas_map_sparse(
     if let Err(e) = g.mem.tlb_invalidate(root) {
         return -e;
     }
+    g.settle_unmaps(root, true);
+    0
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_nvk_vas_unmap_sparse(
+    gpu_id: u32,
+    vas_id: u32,
+    va: u64,
+    size: u64,
+) -> i32 {
+    if size == 0 || (va & 0xfff) != 0 || (size & 0xfff) != 0 {
+        return -EINVAL;
+    }
+    let _guard = unsafe { RmapiNodeLockGuard::acquire() };
+    let Some(g) = crate::ga10x::get(gpu_id) else {
+        return -ENODEV;
+    };
+    let Some(idx) = find_vas(gpu_id, vas_id) else {
+        return -ENOENT;
+    };
+    let root = unsafe { NVK_VAS[idx].root };
+    if let Err(e) = g.mem.unsparsify_range(root, va, size) {
+        return -e;
+    }
+    if let Err(e) = g.fb_flush() {
+        return -e;
+    }
+    if let Err(e) = g.mem.tlb_invalidate(root) {
+        return -e;
+    }
+    g.settle_unmaps(root, true);
     0
 }
 
@@ -737,7 +786,55 @@ pub unsafe extern "C" fn nv_rs_nvk_vas_unmap(
     if let Err(e) = g.mem.tlb_invalidate(root) {
         return -e;
     }
+    g.settle_unmaps(root, true);
     0
+}
+
+/// Enable CTA-level compute preemption on a graphics/compute TSG so long
+/// compute dispatches do not serialize subsequent dispatches until idle.
+fn preempt_compute(g: &mut Ga10xGpu, client: u32, tsg_handle: u32) -> bool {
+    let mut p = [0u8; 32];
+    let _ = fw::wr32(&mut p, 0, 1); // flags: CILP_SET
+    let _ = fw::wr32(&mut p, 4, tsg_handle);
+    let _ = fw::wr32(&mut p, 12, ComputePreemptMode::Cta as u32);
+    let st = match g.rm_control(
+        client,
+        NVK_SUBDEV_HANDLE,
+        CMD_GR_SET_CTXSW_PREEMPTION_MODE,
+        &mut p,
+    ) {
+        Ok(0) => return true,
+        Ok(st) => u64::from(st),
+        Err(e) => u64::from(e.unsigned_abs()),
+    };
+    ga10x_gsp::note(
+        g.pci,
+        b"nvk: compute is only switched out once idle (status)\0",
+        st,
+        0,
+        0,
+        0,
+    );
+    false
+}
+
+/// Returns 1 when every live graphics/compute TSG NVK owns on `gpu_id` has CTA
+/// compute preemption enabled, or 0 if none exist or any failed to enable it.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_nvk_compute_preempts(gpu_id: u32) -> i32 {
+    let _guard = unsafe { RmapiNodeLockGuard::acquire() };
+    let mut found = 0;
+    // SAFETY: RmapiNodeLockGuard serialises all accesses to NVK_CHANS.
+    for c in unsafe { (*core::ptr::addr_of!(NVK_CHANS)).iter() } {
+        if c.in_use && c.gpu_id == gpu_id && c.engine == 1 {
+            if !c.preempts {
+                return 0;
+            }
+            found = 1;
+        }
+    }
+    found
 }
 
 #[unsafe(no_mangle)]
@@ -906,6 +1003,7 @@ pub unsafe extern "C" fn nv_rs_nvk_chan_create(
     let chid = objs::channel_chid(g, client, chan_handle).unwrap_or(0);
     let work_token = objs::work_submit_token_for(g, runlist, chid);
 
+    c.preempts = engine == 1 && preempt_compute(g, client, tsg_handle);
     c.in_use = true;
     c.poisoned = false;
     c.gpu_id = gpu_id;
@@ -1123,12 +1221,28 @@ pub unsafe extern "C" fn nv_rs_nvk_chan_exec(
         &[]
     };
 
-    // Defense-in-depth GPFIFO ring headroom check against live hardware USERD.GP_GET.
+    // Track GPFIFO and trailing push-slot headroom from the channel's coherent
+    // sysmem completion semaphore rather than VRAM USERD.GP_GET (hardware does
+    // not write back USERD+0x88 on Blackwell GB20x, which otherwise stalls
+    // permanently after 4095 GPFIFO entries).
     let needed_entries = push_slice.iter().filter(|p| p.va_len != 0).count() as u32 + 1;
-    let (cur_gp_put, userd_pa_chk) = unsafe { (NVK_CHANS[idx].gp_put, NVK_CHANS[idx].userd_pa) };
-    if let Ok(gp_get) = g.mem.try_rd32(userd_pa_chk + USERD_GPGET_OFF) {
-        let in_flight = cur_gp_put.wrapping_sub(gp_get) & (GPFIFO_ENTRIES - 1);
-        if in_flight + needed_entries >= GPFIFO_ENTRIES {
+    unsafe {
+        let c = &mut NVK_CHANS[idx];
+        let _ = g
+            .sys
+            .dma()
+            .sync_cpu_shared(&c.ring.backing, &c.ring.mapping, SEM_OFF, 4);
+        let done_seq = c.ring.try_rd32(g.sys.dma(), SEM_OFF).unwrap_or(0);
+        if c.seq == 0 || ce::scrub_seq_reached(done_seq, c.seq) {
+            c.gp_tail = c.gp_put;
+            c.mark_seq = 0;
+        } else if c.mark_seq != 0 && ce::scrub_seq_reached(done_seq, c.mark_seq) {
+            c.gp_tail = c.mark_gp_put;
+            c.mark_seq = 0;
+        }
+        let in_flight_gp = c.gp_put.wrapping_sub(c.gp_tail) & (GPFIFO_ENTRIES - 1);
+        let in_flight_pb = c.seq.wrapping_sub(done_seq);
+        if in_flight_gp + needed_entries >= GPFIFO_ENTRIES || in_flight_pb >= PB_SLOTS - 1 {
             return -EAGAIN;
         }
     }
@@ -1217,6 +1331,13 @@ pub unsafe extern "C" fn nv_rs_nvk_chan_exec(
         c.gp_put = gp_put;
         c.pb_slot = (c.pb_slot + 1) % PB_SLOTS;
         c.seq = next_s;
+        if c.mark_seq == 0 {
+            let in_flight_after = c.gp_put.wrapping_sub(c.gp_tail) & (GPFIFO_ENTRIES - 1);
+            if in_flight_after >= (GPFIFO_ENTRIES / 4) {
+                c.mark_seq = next_s;
+                c.mark_gp_put = gp_put;
+            }
+        }
         *out_seq = next_s;
     }
     0
